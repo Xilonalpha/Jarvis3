@@ -1,0 +1,105 @@
+{
+	"backtraceGraph" : 
+	{
+		"commands" : 
+		[
+			"install"
+		],
+		"files" : 
+		[
+			"/app/applet/app/.cxx/Debug/2h5x2s5l/x86_64/_deps/llama-src/CMakeLists.txt"
+		],
+		"nodes" : 
+		[
+			{
+				"file" : 0
+			},
+			{
+				"command" : 0,
+				"file" : 0,
+				"line" : 208,
+				"parent" : 0
+			},
+			{
+				"command" : 0,
+				"file" : 0,
+				"line" : 223,
+				"parent" : 0
+			},
+			{
+				"command" : 0,
+				"file" : 0,
+				"line" : 227,
+				"parent" : 0
+			},
+			{
+				"command" : 0,
+				"file" : 0,
+				"line" : 243,
+				"parent" : 0
+			}
+		]
+	},
+	"installers" : 
+	[
+		{
+			"backtrace" : 1,
+			"component" : "Unspecified",
+			"destination" : "lib",
+			"paths" : 
+			[
+				"_deps/llama-build/src/libllama.a"
+			],
+			"targetId" : "llama::@af043c1aa1ae7f9d767d",
+			"targetIndex" : 3,
+			"type" : "target"
+		},
+		{
+			"backtrace" : 1,
+			"component" : "Unspecified",
+			"destination" : "include",
+			"paths" : 
+			[
+				"/app/applet/app/.cxx/Debug/2h5x2s5l/x86_64/_deps/llama-src/include/llama.h",
+				"/app/applet/app/.cxx/Debug/2h5x2s5l/x86_64/_deps/llama-src/include/llama-cpp.h"
+			],
+			"type" : "file"
+		},
+		{
+			"backtrace" : 2,
+			"component" : "Unspecified",
+			"destination" : "lib/cmake/llama",
+			"paths" : 
+			[
+				"/app/applet/app/.cxx/Debug/2h5x2s5l/x86_64/_deps/llama-build/llama-config.cmake",
+				"/app/applet/app/.cxx/Debug/2h5x2s5l/x86_64/_deps/llama-build/llama-version.cmake"
+			],
+			"type" : "file"
+		},
+		{
+			"backtrace" : 3,
+			"component" : "Unspecified",
+			"destination" : "bin",
+			"paths" : 
+			[
+				"/app/applet/app/.cxx/Debug/2h5x2s5l/x86_64/_deps/llama-src/convert_hf_to_gguf.py"
+			],
+			"type" : "file"
+		},
+		{
+			"backtrace" : 4,
+			"component" : "Unspecified",
+			"destination" : "lib/pkgconfig",
+			"paths" : 
+			[
+				"/app/applet/app/.cxx/Debug/2h5x2s5l/x86_64/_deps/llama-build/llama.pc"
+			],
+			"type" : "file"
+		}
+	],
+	"paths" : 
+	{
+		"build" : "_deps/llama-build",
+		"source" : "/app/applet/app/.cxx/Debug/2h5x2s5l/x86_64/_deps/llama-src"
+	}
+}

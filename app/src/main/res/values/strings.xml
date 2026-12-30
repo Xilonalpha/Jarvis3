@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">XILON Holo</string>
+    <string name="accessibility_service_label">XILON Holo - observare ecran</string>
+    <string name="notification_listener_label">XILON Holo - Direct Reply ecran blocat</string>
+    <string name="tab_console">Consolă</string>
+    <string name="tab_hud">HUD</string>
+    <string name="tab_models">Modele</string>
+    <string name="tab_automation">Sistem</string>
+    <string name="hint_command">Scrie o comandă sau o întrebare...</string>
+    <string name="action_send">Trimite</string>
+    <string name="action_stop">STOP</string>
+    <string name="action_mic_offline">Microfon offline</string>
+    <string name="action_voice_live">Mod vocal live</string>
+    <string name="action_mic_sherpa">Microfon neuronal Sherpa</string>
+    <string name="action_select_gguf">Selectează GGUF</string>
+    <string name="action_import_txt">Importă document TXT</string>
+    <string name="action_import_kokoro">Importă Kokoro ZIP</string>
+    <string name="action_test_kokoro">Testează Kokoro (EN)</string>
+    <string name="action_import_onnx">Importă modele ONNX</string>
+    <string name="action_check_voice_models">Stare modele vocale</string>
+    <string name="action_import_gesture">Importă model gesturi</string>
+    <string name="action_observe_screen">Observă ecran (5s)</string>
+    <string name="action_read_screen">Citește ecranul</string>
+    <string name="action_clear_screen">Șterge observația</string>
+    <string name="action_enable_accessibility">Setări accesibilitate</string>
+    <string name="label_offline_tts">Răspuns vocal offline (RO)</string>
+    <string name="label_kokoro_en">Voce neuronală Kokoro (EN)</string>
+    <string name="label_hey_jarvis">Wake Word hands-free (Sherpa-ONNX)</string>
+    <string name="label_wake_launch_voice">Pornește Mod Vocal Live la activare</string>
+    <string name="label_wake_auto_rearm">Auto-rearmare după răspuns</string>
+    <string name="action_import_kws_zip">Importă KWS ZIP</string>
+    <string name="label_air_touch">Control gesturi Air Touch</string>
+    <string name="share_to_brain_label">Trimite în Memoria XILON</string>
+</resources>

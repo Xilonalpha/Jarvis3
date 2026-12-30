@@ -1,0 +1,6 @@
+{
+  "name": "XILON Holo",
+  "description": "Android-first local AI assistant with offline GGUF inference, voice, RAG, screen observation, Air Touch gestures, and automated local skills.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

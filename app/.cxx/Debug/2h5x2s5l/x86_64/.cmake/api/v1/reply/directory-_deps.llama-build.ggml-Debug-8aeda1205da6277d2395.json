@@ -1,0 +1,104 @@
+{
+	"backtraceGraph" : 
+	{
+		"commands" : 
+		[
+			"install"
+		],
+		"files" : 
+		[
+			"/app/applet/app/.cxx/Debug/2h5x2s5l/x86_64/_deps/llama-src/ggml/CMakeLists.txt"
+		],
+		"nodes" : 
+		[
+			{
+				"file" : 0
+			},
+			{
+				"command" : 0,
+				"file" : 0,
+				"line" : 278,
+				"parent" : 0
+			},
+			{
+				"command" : 0,
+				"file" : 0,
+				"line" : 279,
+				"parent" : 0
+			},
+			{
+				"command" : 0,
+				"file" : 0,
+				"line" : 360,
+				"parent" : 0
+			}
+		]
+	},
+	"installers" : 
+	[
+		{
+			"backtrace" : 1,
+			"component" : "Unspecified",
+			"destination" : "lib",
+			"paths" : 
+			[
+				"_deps/llama-build/ggml/src/libggml.a"
+			],
+			"targetId" : "ggml::@5dca07ab0e77b5af6ddc",
+			"targetIndex" : 0,
+			"type" : "target"
+		},
+		{
+			"backtrace" : 1,
+			"component" : "Unspecified",
+			"destination" : "include",
+			"paths" : 
+			[
+				"/app/applet/app/.cxx/Debug/2h5x2s5l/x86_64/_deps/llama-src/ggml/include/ggml.h",
+				"/app/applet/app/.cxx/Debug/2h5x2s5l/x86_64/_deps/llama-src/ggml/include/ggml-cpu.h",
+				"/app/applet/app/.cxx/Debug/2h5x2s5l/x86_64/_deps/llama-src/ggml/include/ggml-alloc.h",
+				"/app/applet/app/.cxx/Debug/2h5x2s5l/x86_64/_deps/llama-src/ggml/include/ggml-backend.h",
+				"/app/applet/app/.cxx/Debug/2h5x2s5l/x86_64/_deps/llama-src/ggml/include/ggml-blas.h",
+				"/app/applet/app/.cxx/Debug/2h5x2s5l/x86_64/_deps/llama-src/ggml/include/ggml-cann.h",
+				"/app/applet/app/.cxx/Debug/2h5x2s5l/x86_64/_deps/llama-src/ggml/include/ggml-cpp.h",
+				"/app/applet/app/.cxx/Debug/2h5x2s5l/x86_64/_deps/llama-src/ggml/include/ggml-cuda.h",
+				"/app/applet/app/.cxx/Debug/2h5x2s5l/x86_64/_deps/llama-src/ggml/include/ggml-kompute.h",
+				"/app/applet/app/.cxx/Debug/2h5x2s5l/x86_64/_deps/llama-src/ggml/include/ggml-opt.h",
+				"/app/applet/app/.cxx/Debug/2h5x2s5l/x86_64/_deps/llama-src/ggml/include/ggml-metal.h",
+				"/app/applet/app/.cxx/Debug/2h5x2s5l/x86_64/_deps/llama-src/ggml/include/ggml-rpc.h",
+				"/app/applet/app/.cxx/Debug/2h5x2s5l/x86_64/_deps/llama-src/ggml/include/ggml-sycl.h",
+				"/app/applet/app/.cxx/Debug/2h5x2s5l/x86_64/_deps/llama-src/ggml/include/ggml-vulkan.h",
+				"/app/applet/app/.cxx/Debug/2h5x2s5l/x86_64/_deps/llama-src/ggml/include/gguf.h"
+			],
+			"type" : "file"
+		},
+		{
+			"backtrace" : 2,
+			"component" : "Unspecified",
+			"destination" : "lib",
+			"paths" : 
+			[
+				"_deps/llama-build/ggml/src/libggml-base.a"
+			],
+			"targetId" : "ggml-base::@5dca07ab0e77b5af6ddc",
+			"targetIndex" : 1,
+			"type" : "target"
+		},
+		{
+			"backtrace" : 3,
+			"component" : "Unspecified",
+			"destination" : "lib/cmake/ggml",
+			"paths" : 
+			[
+				"/app/applet/app/.cxx/Debug/2h5x2s5l/x86_64/_deps/llama-build/ggml/ggml-config.cmake",
+				"/app/applet/app/.cxx/Debug/2h5x2s5l/x86_64/_deps/llama-build/ggml/ggml-version.cmake"
+			],
+			"type" : "file"
+		}
+	],
+	"paths" : 
+	{
+		"build" : "_deps/llama-build/ggml",
+		"source" : "/app/applet/app/.cxx/Debug/2h5x2s5l/x86_64/_deps/llama-src/ggml"
+	}
+}

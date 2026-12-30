@@ -1,0 +1,15 @@
+# ninja log v5
+18	737	1795799792210514245	_deps/llama-build/ggml/src/CMakeFiles/ggml-base.dir/ggml-alloc.c.o	b6dd88ce81a109b
+13	1735	1795799793207093034	_deps/llama-build/ggml/src/CMakeFiles/ggml-base.dir/ggml.c.o	a6d89ba1386f4d40
+27	1911	1795799793381706893	_deps/llama-build/ggml/src/CMakeFiles/ggml-base.dir/ggml-threading.cpp.o	7064e00395628bfb
+791	2512	1795799793984738848	_deps/llama-build/ggml/src/CMakeFiles/ggml-base.dir/ggml-quants.c.o	52bcb9ffb3dbf27e
+6	2617	1795799794086605894	CMakeFiles/xilon_llama.dir/bridge.cpp.o	2ea3a71578a56469
+22	2847	1795799794320307866	_deps/llama-build/ggml/src/CMakeFiles/ggml-base.dir/ggml-backend.cpp.o	8a18f75884d018f
+24	3826	1795799795295299232	_deps/llama-build/ggml/src/CMakeFiles/ggml-base.dir/ggml-opt.cpp.o	59a74c0942468a81
+2617	4536	1795799796003833853	_deps/llama-build/ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/ggml-cpu.c.o	849a45cb03ca85de
+4536	4613	1795799796088995773	_deps/llama-build/ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/ggml-cpu-hbm.cpp.o	1e5a299b70ccf468
+2512	4896	1795799796320822772	_deps/llama-build/ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/ggml-cpu-aarch64.cpp.o	97882e4cd7d13843
+1914	5033	1795799796500666908	_deps/llama-build/ggml/src/CMakeFiles/ggml.dir/ggml-backend-reg.cpp.o	9f482b2495fde24a
+2847	5235	1795799796702848628	_deps/llama-build/ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/ggml-cpu.cpp.o	b16f6c8256151c60
+4613	5727	1795799797200207549	_deps/llama-build/ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/ggml-cpu-quants.c.o	9c84beefa05a15fb
+3826	6191	1795799797630471787	_deps/llama-build/ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/ggml-cpu-traits.cpp.o	5645d3e4526d8127

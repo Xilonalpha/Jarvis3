@@ -1,0 +1,6 @@
+File: binaries/xilon-jarvis-debug.apk
+ApplicationId: com.aistudio.xilonholo.jrvs
+Version: 0.3.0-holo (code 2)
+Size: 79628436 bytes (75.94 MB)
+SHA-256: 48b3af60da7150b8d3d997d9b00ddfedea3ef1169fce406ba3a670293d3352b0
+BuiltAt: 2026-12-03T06:19:50.250613121Z
