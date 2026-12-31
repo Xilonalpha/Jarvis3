@@ -164,6 +164,9 @@ class JarvisController(
         java.util.concurrent.ArrayBlockingQueue<Runnable>(8),
         java.util.concurrent.ThreadPoolExecutor.AbortPolicy(),
     )
+    private val ragSnapshotExecutor = Executors.newSingleThreadExecutor()
+    private val ragSnapshotRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val ragSnapshotDirty = java.util.concurrent.atomic.AtomicBoolean(false)
     private val downloadExecutor = Executors.newSingleThreadExecutor()
     private val searchExecutor = Executors.newSingleThreadExecutor()
     private val sttExecutor = Executors.newSingleThreadExecutor()
@@ -274,7 +277,7 @@ class JarvisController(
     private var observedScreen: String? = null
     private var observedAt = 0L
     private var lastSuccessfulPlan: List<String>? = null
-    private var destroyed = false
+    @Volatile private var destroyed = false
     private var consecutiveVoiceNoMatch = 0
     private var userManuallyPausedVoice = false
     private var userDisabledBackgroundListen = false
@@ -405,16 +408,26 @@ class JarvisController(
             } else {
                 nativeBackend
             }
-            runCatching { kokoroVoice?.warmUp() }
-            runCatching {
-                vectorStore.syncExistingLocalSources(
-                    knowledgeDir = File(activity.filesDir, "knowledge"),
-                    memoryEntries = memory.allEntries(),
-                )
-            }
             runOnMain {
                 _state.update { it.copy(hardwareBackendSummary = hwSummary) }
                 refreshSystemSnapshot()
+            }
+        }
+        // Startup indexing/voice preparation must not sit ahead of model restore
+        // and user commands on the dedicated inference worker.
+        val appContext = activity.applicationContext
+        memoryIndexer.execute {
+            runCatching {
+                LocalVectorStore(appContext).use { store ->
+                    store.drainPending()
+                    store.syncExistingLocalSources(File(appContext.filesDir, "knowledge"), memory.allEntries())
+                    // Incremental bounded migration, without discarding legacy text.
+                    store.reindexMismatchedChunks(300)
+                }
+            }.onFailure { Log.w("XilonPerf", "memory_startup_index_failed") }
+            if (!destroyed) {
+                runCatching { kokoroVoice?.warmUp() }
+                refreshRagSnapshot()
             }
         }
         appendMessage(
@@ -976,6 +989,39 @@ class JarvisController(
         _state.update { it.copy(autoRagEnabled = !it.autoRagEnabled) }
     }
 
+    private fun refreshRagSnapshot() {
+        if (destroyed) return
+        ragSnapshotDirty.set(true)
+        if (!ragSnapshotRunning.compareAndSet(false, true)) return
+        val appContext = activity.applicationContext
+        try {
+            ragSnapshotExecutor.execute {
+                try {
+                    while (!destroyed && ragSnapshotDirty.getAndSet(false)) {
+                        runCatching {
+                            LocalVectorStore(appContext).use { store ->
+                                val stats = store.stats()
+                                val docs = store.listDocuments()
+                                val count = maxOf(stats.documentCount, File(appContext.filesDir, "knowledge")
+                                    .listFiles()?.count { it.isFile && it.extension.equals("txt", true) } ?: 0)
+                                runOnMain {
+                                    if (!destroyed) _state.update {
+                                        it.copy(vectorStats = stats, indexedDocuments = docs, knowledgeDocCount = count)
+                                    }
+                                }
+                            }
+                        }.onFailure { Log.w("XilonPerf", "rag_snapshot_failed") }
+                    }
+                } finally {
+                    ragSnapshotRunning.set(false)
+                    if (ragSnapshotDirty.get() && !destroyed) refreshRagSnapshot()
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            ragSnapshotRunning.set(false)
+        }
+    }
+
     fun refreshSystemSnapshot() {
         val telemetry = readTelemetry()
         val modelSnap = runCatching { ModelStore.snapshot(activity) }.getOrElse { _state.value.modelSnapshot }
@@ -985,13 +1031,7 @@ class JarvisController(
         val roNeuralReady = neuralV?.romanianNeuralInstalled() == true
         val sherpaSttReady = modelSnap.speechReady
         val sherpaSttName = if (sherpaSttReady) "Sherpa-ONNX Whisper (RO Offline)" else "Android Speech"
-        val knowledgeDir = File(activity.filesDir, "knowledge")
-        val vecStats = runCatching { vectorStore.stats() }.getOrElse { _state.value.vectorStats }
-        val indexedDocs = runCatching { vectorStore.listDocuments() }.getOrDefault(emptyList())
-        val docCount = maxOf(
-            vecStats.documentCount,
-            knowledgeDir.listFiles()?.count { it.isFile && it.extension.equals("txt", true) } ?: 0,
-        )
+        refreshRagSnapshot()
         val skills = runCatching { SkillStore(activity).names() }.getOrDefault(emptyList())
         val graph = runCatching { LocalGraph(activity).use { it.summary() } }.getOrDefault("Nicio relație observată.")
         val journal = runCatching { TaskJournal(activity).summary() }.getOrDefault("Jurnal gol.")
@@ -1037,9 +1077,6 @@ class JarvisController(
                 voiceEngineSummary = activeVoiceSummaryLabel(),
                 visionProjectorLoaded = nativeModel?.hasVisionProjector() == true,
                 visionProjectorName = nativeModel?.loadedProjectorName.orEmpty(),
-                knowledgeDocCount = docCount,
-                vectorStats = vecStats,
-                indexedDocuments = indexedDocs,
                 savedSkills = skills,
                 memoryEntries = memory.allEntries(),
                 bridgeConfig = bridge.loadConfig(),
@@ -3935,6 +3972,7 @@ class JarvisController(
         InAppModelDownloader.cancelActive()
         worker.shutdown()
         memoryIndexer.shutdownNow()
+        ragSnapshotExecutor.shutdownNow()
         downloadExecutor.shutdown()
         searchExecutor.shutdown()
         sttExecutor.shutdown()
@@ -4672,22 +4710,28 @@ class JarvisController(
                         if (!grounded && liveGround == null && isUsefulReply && q.length >= 12 && rawAnswer.length >= 32) {
                             val indexText = "Întrebare utilizator: $q\nRăspuns AI neverificat: ${rawAnswer.take(400)}"
                             val appContext = activity.applicationContext
-                            runCatching {
-                                memoryIndexer.execute {
-                                    if (!model.isSessionCancelled(nativeSessionId)) {
-                                        runCatching {
-                                            LocalVectorStore(appContext).use { store ->
-                                                store.upsertDocument(
-                                                    docId = "conv:${java.util.UUID.randomUUID()}",
-                                                    title = "Conversație: ${q.take(36)}",
-                                                    category = LocalVectorStore.CATEGORY_CONVERSATION,
-                                                    text = indexText,
-                                                )
-                                            }
-                                        }.onFailure { Log.w("XilonPerf", "memory_index_failed") }
+                            // Persist first, so executor saturation/recreation does not lose completed Q&A.
+                            val queued = runCatching {
+                                !model.isSessionCancelled(nativeSessionId) &&
+                                    LocalVectorStore(appContext).use { store ->
+                                        store.enqueueConversation(
+                                            docId = "conv:${java.util.UUID.randomUUID()}",
+                                            title = "Conversație: ${q.take(36)}",
+                                            text = indexText,
+                                        )
                                     }
-                                }
-                            }.onFailure { Log.w("XilonPerf", "memory_index_queue_full") }
+                            }.getOrElse { Log.w("XilonPerf", "memory_index_enqueue_failed"); false }
+                            if (queued) {
+                                runCatching {
+                                    memoryIndexer.execute {
+                                        runCatching { LocalVectorStore(appContext).use { it.drainPending() } }
+                                            .onFailure { Log.w("XilonPerf", "memory_index_failed") }
+                                        refreshRagSnapshot()
+                                    }
+                                }.onFailure { Log.w("XilonPerf", "memory_index_deferred") }
+                            } else {
+                                Log.w("XilonPerf", "memory_index_not_queued")
+                            }
                         }
                     }
                     sourced

@@ -15,3 +15,5 @@ jobs:
           distribution: temurin
           java-version: '17'
       - run: bash tools/test-native-gate.sh
+      - run: bash tools/test-download-resume.sh
+      - run: python tools/test-rag-schema.py

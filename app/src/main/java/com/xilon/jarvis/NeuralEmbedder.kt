@@ -41,6 +41,7 @@ object NeuralEmbedder {
 
     @Volatile
     private var loadedModelPath: String? = null
+    private var loadedIdentity: String? = null
 
     @Volatile
     private var detectedDim: Int = 384
@@ -86,6 +87,7 @@ object NeuralEmbedder {
             session = null
             tokenizer = null
             loadedModelPath = null
+            loadedIdentity = null
         }
     }
 
@@ -93,19 +95,43 @@ object NeuralEmbedder {
      * Generates an L2-normalized dense semantic vector via ONNX Runtime if the neural embedder
      * is installed, or returns `null` so the caller can fall back to [LocalVectorEngine].
      */
-    fun embed(context: Context, text: String): FloatArray? {
+    data class TaggedEmbedding(val vector: FloatArray, val identity: String)
+
+    // Serialize model replacement with inference, so a session cannot load a mixed pair.
+    fun replaceInstalledPair(install: () -> Unit) = synchronized(lock) {
+        reload()
+        install()
+    }
+
+    fun validatePair(model: File, tokens: File) = synchronized(lock) {
+        require(model.length() > 1_000_000L && tokens.length() > 10_000L) { "Pachet embedder incomplet." }
+        LocalTokenizer.load(tokens)
+        val ortEnv = env ?: OrtEnvironment.getEnvironment().also { env = it }
+        OrtSession.SessionOptions().use { options ->
+            ortEnv.createSession(model.absolutePath, options).use { candidate ->
+                require("input_ids" in candidate.inputNames && candidate.outputNames.isNotEmpty()) {
+                    "Model ONNX incompatibil cu motorul de embedding."
+                }
+            }
+        }
+    }
+
+    fun embed(context: Context, text: String): FloatArray? = embedTagged(context, text)?.vector
+
+    fun embedTagged(context: Context, text: String): TaggedEmbedding? {
         val cleaned = text.trim()
         if (cleaned.isEmpty()) return null
-        val modelFile = findModelFile(context) ?: return null
-        val tokFile = findTokenizerFile(context) ?: return null
 
         return runCatching {
             synchronized(lock) {
+            val modelFile = findModelFile(context) ?: return@runCatching null
+            val tokFile = findTokenizerFile(context) ?: return@runCatching null
+            val fileStamp = listOf(modelFile, tokFile).joinToString("|") { "${it.absolutePath}:${it.length()}:${it.lastModified()}" }
             val activeSession: OrtSession
             val activeTok: LocalTokenizer
             val activeEnv: OrtEnvironment
             synchronized(lock) {
-                if (session == null || tokenizer == null || loadedModelPath != modelFile.absolutePath) {
+                if (session == null || tokenizer == null || loadedModelPath != fileStamp) {
                     runCatching { session?.close() }
                     val ortEnv = env ?: OrtEnvironment.getEnvironment().also { env = it }
                     val opts = OrtSession.SessionOptions().apply {
@@ -114,10 +140,12 @@ object NeuralEmbedder {
                     }
                     session = null
                     tokenizer = null
+                    val identity = "onnx:meanpool-v1:" + sha256(modelFile) + ":" + sha256(tokFile)
                     val nextTokenizer = LocalTokenizer.load(tokFile)
                     session = opts.use { ortEnv.createSession(modelFile.absolutePath, it) }
                     tokenizer = nextTokenizer
-                    loadedModelPath = modelFile.absolutePath
+                    loadedModelPath = fileStamp
+                    loadedIdentity = identity
                 }
                 activeEnv = env ?: OrtEnvironment.getEnvironment().also { env = it }
                 activeSession = session ?: return@runCatching null
@@ -156,7 +184,8 @@ object NeuralEmbedder {
                     val pooled = extractMeanPooledVector(rawValue, encoded.attentionMask)
                     if (pooled != null && pooled.isNotEmpty()) {
                         detectedDim = pooled.size
-                        l2Normalize(pooled)
+                        val identity = loadedIdentity ?: return@runCatching null
+                        TaggedEmbedding(l2Normalize(pooled), "$identity:d${pooled.size}")
                     } else {
                         null
                     }
@@ -166,6 +195,19 @@ object NeuralEmbedder {
             }
             }
         }.getOrNull()
+    }
+
+    private fun sha256(file: File): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        file.inputStream().buffered().use { input ->
+            val bytes = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(bytes)
+                if (n < 0) break
+                digest.update(bytes, 0, n)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(java.util.Locale.ROOT, it.toInt() and 0xff) }
     }
 
     private fun extractMeanPooledVector(rawValue: Any?, attentionMask: LongArray): FloatArray? {

@@ -125,6 +125,7 @@ object InAppModelDownloader {
      * Downloads and auto-installs [entry] straight into app-private storage, invoking [onProgress]
      * with live percentage, MiB, and MB/s speed.
      */
+    @Synchronized
     fun downloadAndInstall(
         context: Context,
         entry: HfModelEntry,
@@ -149,24 +150,38 @@ object InAppModelDownloader {
                 val cleanMmprojName = rawMmprojName.lowercase(Locale.ROOT)
                     .removePrefix("mmproj-")
                     .replace(Regex("[^a-z0-9._-]"), "_")
-                val mainDest = File(context.filesDir, "model-${mainName.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9._-]"), "_")}")
-                val mmprojDest = File(context.filesDir, "mmproj-$cleanMmprojName")
-
                 val resolvedMain = resolveDownloadUrlOrFallback(primaryUrl, entry.repoId, wantMmproj = false)
-                streamDownloadFile(context, resolvedMain, mainDest, entry, "Pas 1/2: Se descarcă modelul Vision...", onProgress)
-                verifyGgufMagic(mainDest)
-
                 val secUrl = entry.secondaryDownloadUrl
                     ?: resolveDownloadUrlOrFallback(primaryUrl, entry.repoId, wantMmproj = true)
                 val resolvedSec = resolveDownloadUrlOrFallback(secUrl, entry.repoId, wantMmproj = true)
-                streamDownloadFile(context, resolvedSec, mmprojDest, entry, "Pas 2/2: Se descarcă proiectorul mmproj...", onProgress)
-                verifyGgufMagic(mmprojDest)
-
+                // Never overwrite the active pair while either download is still incomplete.
+                val stage = File(context.filesDir, "vlm-stage-${DownloadResumePolicy.key(resolvedMain + "\n" + resolvedSec).take(24)}")
+                check(stage.isDirectory || stage.mkdirs()) { "Director temporar indisponibil." }
+                val mainStage = File(stage, "main.gguf")
+                val mmprojStage = File(stage, "mmproj.gguf")
+                streamDownloadFile(context, resolvedMain, mainStage, entry, "Pas 1/2: Se descarcă modelul Vision...", onProgress)
+                streamDownloadFile(context, resolvedSec, mmprojStage, entry, "Pas 2/2: Se descarcă proiectorul mmproj...", onProgress)
+                verifyGgufMagic(mainStage)
+                verifyGgufMagic(mmprojStage)
+                check(!cancelFlag.get()) { "Instalare anulată." }
+                // Versioned root filenames preserve compatibility with the controller's existing prefs.
+                val version = UUID.randomUUID().toString()
+                val mainDest = File(context.filesDir, "model-$version-${mainName.lowercase(Locale.ROOT)}")
+                val mmprojDest = File(context.filesDir, "mmproj-$version-$cleanMmprojName")
+                try {
+                    java.nio.file.Files.move(mainStage.toPath(), mainDest.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+                    java.nio.file.Files.move(mmprojStage.toPath(), mmprojDest.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+                } catch (e: Exception) {
+                    mainDest.delete()
+                    mmprojDest.delete()
+                    throw e
+                }
+                stage.deleteRecursively()
                 InstalledModelResult.GgufReady(modelFile = mainDest, projectorFile = mmprojDest, label = entry.name)
             }
 
             HfInstallTarget.SHERPA_KWS_TAR_BZ2 -> {
-                val archive = File(context.cacheDir, "dl-kws-${UUID.randomUUID()}.tar.bz2")
+                val archive = File(context.cacheDir, "dl-kws-${DownloadResumePolicy.key(primaryUrl).take(24)}.tar.bz2")
                 try {
                     streamDownloadFile(context, primaryUrl, archive, entry, "Se descarcă Sherpa KWS...", onProgress)
                     onProgress(ActiveModelDownload(entry.id, entry.name, 96, 0f, 0f, 0f, "Se extrage Sherpa-ONNX KWS..."))
@@ -188,7 +203,7 @@ object InAppModelDownloader {
             }
 
             HfInstallTarget.SHERPA_WHISPER_TAR_BZ2 -> {
-                val archive = File(context.cacheDir, "dl-whisper-${UUID.randomUUID()}.tar.bz2")
+                val archive = File(context.cacheDir, "dl-whisper-${DownloadResumePolicy.key(primaryUrl).take(24)}.tar.bz2")
                 try {
                     streamDownloadFile(context, primaryUrl, archive, entry, "Se descarcă Whisper Română...", onProgress)
                     onProgress(ActiveModelDownload(entry.id, entry.name, 96, 0f, 0f, 0f, "Se extrage Whisper STT..."))
@@ -213,7 +228,7 @@ object InAppModelDownloader {
             }
 
             HfInstallTarget.PIPER_RO_TAR_BZ2 -> {
-                val archive = File(context.cacheDir, "dl-piper-ro-${UUID.randomUUID()}.tar.bz2")
+                val archive = File(context.cacheDir, "dl-piper-ro-${DownloadResumePolicy.key(primaryUrl).take(24)}.tar.bz2")
                 try {
                     streamDownloadFile(context, primaryUrl, archive, entry, "Se descarcă vocea neurală Română...", onProgress)
                     onProgress(ActiveModelDownload(entry.id, entry.name, 95, 0f, 0f, 0f, "Se instalează Piper VITS Română..."))
@@ -238,7 +253,7 @@ object InAppModelDownloader {
             }
 
             HfInstallTarget.KOKORO_EN_TAR_BZ2 -> {
-                val archive = File(context.cacheDir, "dl-kokoro-${UUID.randomUUID()}.tar.bz2")
+                val archive = File(context.cacheDir, "dl-kokoro-${DownloadResumePolicy.key(primaryUrl).take(24)}.tar.bz2")
                 try {
                     streamDownloadFile(context, primaryUrl, archive, entry, "Se descarcă Kokoro-82M Neural...", onProgress)
                     onProgress(ActiveModelDownload(entry.id, entry.name, 95, 0f, 0f, 0f, "Se instalează Kokoro-82M..."))
@@ -273,18 +288,18 @@ object InAppModelDownloader {
             }
 
             HfInstallTarget.ONNX_EMBEDDER_PAIR -> {
-                val dir = NeuralEmbedder.embedderDir(context).apply { mkdirs() }
-                val modelDest = File(dir, NeuralEmbedder.MODEL_FILENAME)
-                val tokDest = File(dir, NeuralEmbedder.TOKENIZER_FILENAME)
+                val dir = NeuralEmbedder.embedderDir(context)
                 val secUrl = entry.secondaryDownloadUrl
                     ?: "https://huggingface.co/${entry.repoId}/resolve/main/tokenizer.json"
-
+                val stage = File(dir.parentFile, "embedder-stage-${DownloadResumePolicy.key(primaryUrl + "\n" + secUrl).take(24)}")
+                check(stage.isDirectory || stage.mkdirs()) { "Director temporar indisponibil." }
+                val modelDest = File(stage, NeuralEmbedder.MODEL_FILENAME)
+                val tokDest = File(stage, NeuralEmbedder.TOKENIZER_FILENAME)
                 streamDownloadFile(context, primaryUrl, modelDest, entry, "Pas 1/2: Se descarcă ONNX Neural Embedder...", onProgress)
                 streamDownloadFile(context, secUrl, tokDest, entry, "Pas 2/2: Se descarcă tokenizer-ul multilingv...", onProgress)
-                NeuralEmbedder.reload()
-                require(NeuralEmbedder.isInstalled(context)) {
-                    "Instalarea ONNX Neural Embedder nu s-a finalizat complet."
-                }
+                NeuralEmbedder.validatePair(modelDest, tokDest)
+                check(!cancelFlag.get()) { "Instalare anulată." }
+                NeuralEmbedder.replaceInstalledPair { moveDirectoryReplacing(stage, dir) }
                 InstalledModelResult.VoicePackReady(
                     target = entry.installTarget,
                     summary = "ONNX Neural Embedder (384D RO/EN) instalat! Memoria semantică RAG a fost activată.",
@@ -328,40 +343,78 @@ object InAppModelDownloader {
     ) {
         destination.parentFile?.mkdirs()
         val partFile = File(destination.parentFile, "${destination.name}.part")
-        // Safe restart until persisted strong ETag and Content-Range validation are implemented.
-        if (partFile.exists()) check(partFile.delete()) { "Fișier temporar blocat." }
-        var existingBytes = 0L
-
+        val metaFile = File(destination.parentFile, "${destination.name}.part.meta")
+        val maxBytes = 12L * 1024 * 1024 * 1024
+        val sourceKey = DownloadResumePolicy.key(urlStr)
+        fun resourceKey(conn: HttpURLConnection): String =
+            DownloadResumePolicy.key(conn.url.protocol + "://" + conn.url.authority + conn.url.path)
+        fun clearPartial() {
+            check(!metaFile.exists() || metaFile.delete()) { "Metadate temporare blocate." }
+            check(!partFile.exists() || partFile.delete()) { "Fișier temporar blocat." }
+        }
+        // Only resume a known resource with a strong RFC validator and a known total length.
+        val meta = runCatching { metaFile.readLines().takeIf { it.size == 4 } }.getOrNull()
+        val previousTotal = meta?.get(3)?.toLongOrNull() ?: -1L
+        val previousTag = meta?.get(2)
+        var existingBytes = partFile.length()
+        if (meta?.get(0) != sourceKey || !DownloadResumePolicy.strongEtag(previousTag) ||
+            previousTotal !in 1..maxBytes || existingBytes <= 0L || existingBytes >= previousTotal) {
+            clearPartial()
+            existingBytes = 0L
+        }
         onProgress(ActiveModelDownload(entry.id, entry.name, 0, existingBytes / 1048576f, 0f, 0f, stageLabel))
 
-        var conn = openConnectionFollowingRedirects(urlStr, method = "GET", rangeStart = existingBytes)
+        var conn = openConnectionFollowingRedirects(urlStr, method = "GET", rangeStart = existingBytes,
+            ifRange = if (existingBytes > 0L) previousTag else null)
         try {
             var code = conn.responseCode
-            if (code == 416 && existingBytes > 0L) {
-                // Range not satisfiable (stale .part) -> restart cleanly from byte 0
-                conn.disconnect()
-                partFile.delete()
-                existingBytes = 0L
-                conn = openConnectionFollowingRedirects(urlStr, method = "GET", rangeStart = 0L)
-                code = conn.responseCode
+            if (existingBytes > 0L) {
+                val validResume = code == HttpURLConnection.HTTP_PARTIAL &&
+                    meta?.get(1) == resourceKey(conn) &&
+                    DownloadResumePolicy.acceptsRange(existingBytes, previousTotal, previousTag,
+                        conn.getHeaderField("ETag"), conn.getHeaderField("Content-Range"),
+                        conn.contentLengthLong, conn.getHeaderField("Content-Encoding"))
+                if (!validResume) {
+                    conn.disconnect()
+                    clearPartial()
+                    existingBytes = 0L
+                    conn = openConnectionFollowingRedirects(urlStr, method = "GET", rangeStart = 0L)
+                    code = conn.responseCode
+                }
             }
-            require(code in 200..299) { "Serverul a răspuns cu HTTP $code la descărcare." }
-
-            val isPartial = code == HttpURLConnection.HTTP_PARTIAL
-            if (!isPartial && existingBytes > 0L) {
-                partFile.delete()
-                existingBytes = 0L
+            require(code == if (existingBytes > 0L) HttpURLConnection.HTTP_PARTIAL else HttpURLConnection.HTTP_OK) {
+                "Serverul a răspuns cu HTTP $code la descărcare."
             }
-
-            require(!isPartial) { "Răspuns HTTP parțial neașteptat." }
+            require(DownloadResumePolicy.identityEncoding(conn.getHeaderField("Content-Encoding"))) {
+                "Codificare HTTP incompatibilă cu descărcarea verificată."
+            }
             val contentLen = conn.contentLengthLong
-            val maxBytes = 12L * 1024 * 1024 * 1024
-            require(contentLen <= maxBytes) { "Fișierul depășește limita de 12 GiB." }
-            val totalBytes = if (contentLen > 0L) existingBytes + contentLen else -1L
+            val totalBytes = if (existingBytes > 0L) previousTotal else contentLen
+            require(totalBytes <= maxBytes) { "Fișierul depășește limita de 12 GiB." }
+            if (existingBytes == 0L) {
+                val tag = conn.getHeaderField("ETag")
+                if (totalBytes > 0L && DownloadResumePolicy.strongEtag(tag)) {
+                    // Establish metadata before writing any bytes; replace atomically.
+                    val tempMeta = File(metaFile.parentFile, "${metaFile.name}.tmp")
+                    try {
+                        FileOutputStream(tempMeta).use { output ->
+                            output.write(listOf(sourceKey, resourceKey(conn), tag, totalBytes.toString())
+                                .joinToString("\n").toByteArray(Charsets.UTF_8))
+                            output.fd.sync()
+                        }
+                        java.nio.file.Files.move(tempMeta.toPath(), metaFile.toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                            java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+                    } finally {
+                        tempMeta.delete()
+                    }
+                }
+            }
             val freePath = destination.parentFile?.path ?: destination.path
             val freeBytes = StatFs(freePath).availableBytes
-            if (contentLen > 0L && contentLen + (64L * 1024L * 1024L) > freeBytes) {
-                error("Spațiu insuficient pe telefon (${freeBytes / 1048576} MiB disponibili, necesari ${contentLen / 1048576} MiB).")
+            val remainingBytes = if (totalBytes > 0L) totalBytes - existingBytes else contentLen
+            if (remainingBytes > 0L && remainingBytes + (64L * 1024L * 1024L) > freeBytes) {
+                error("Spațiu insuficient pe telefon (${freeBytes / 1048576} MiB disponibili, necesari ${remainingBytes / 1048576} MiB).")
             }
 
             var downloaded = existingBytes
@@ -372,6 +425,7 @@ object InAppModelDownloader {
             conn.inputStream.use { rawIn ->
                 val input = BufferedInputStream(rawIn, 65536)
                 RandomAccessFile(partFile, "rw").use { raf ->
+                    if (existingBytes == 0L) raf.setLength(0L)
                     raf.seek(existingBytes)
                     val buffer = ByteArray(65536)
                     while (true) {
@@ -380,7 +434,7 @@ object InAppModelDownloader {
                         }
                         val n = input.read(buffer)
                         if (n < 0) break
-                        require(downloaded + n <= maxBytes) { "Fișier prea mare." }
+                        require(downloaded + n <= maxBytes && (totalBytes < 0L || downloaded + n <= totalBytes)) { "Fișier prea mare sau răspuns HTTP prea lung." }
                         require(SystemClock.elapsedRealtime() - startedAt <= 3_600_000L) { "Termen de descărcare depășit." }
                         raf.write(buffer, 0, n)
                         downloaded += n
@@ -414,6 +468,7 @@ object InAppModelDownloader {
             check(!cancelFlag.get()) { "Descărcare anulată." }
             if (destination.name.endsWith(".gguf", true)) verifyGgufMagic(partFile)
             java.nio.file.Files.move(partFile.toPath(), destination.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+            metaFile.delete()
             onProgress(
                 ActiveModelDownload(
                     entryId = entry.id,
@@ -426,8 +481,9 @@ object InAppModelDownloader {
                 )
             )
         } catch (t: Throwable) {
-            if (cancelFlag.get()) {
+            if (cancelFlag.get() || !partFile.exists() || !metaFile.exists()) {
                 partFile.delete()
+                metaFile.delete()
             }
             throw t
         } finally {
@@ -439,6 +495,7 @@ object InAppModelDownloader {
         initialUrl: String,
         method: String,
         rangeStart: Long,
+        ifRange: String? = null,
     ): HttpURLConnection {
         var currentUrl = initialUrl
         for (hop in 0..6) {
@@ -464,8 +521,10 @@ object InAppModelDownloader {
                 connectTimeout = 20_000
                 readTimeout = 45_000
                 setRequestProperty("User-Agent", "XilonJarvisAndroid/1.0")
+                setRequestProperty("Accept-Encoding", "identity")
                 if (rangeStart > 0L && method == "GET") {
                     setRequestProperty("Range", "bytes=$rangeStart-")
+                    if (ifRange != null) setRequestProperty("If-Range", ifRange)
                 }
             }
             val code = conn.responseCode
@@ -575,6 +634,7 @@ object InAppModelDownloader {
                     if (entry.isDirectory) {
                         out.mkdirs()
                     } else {
+                        require(entry.isFile && !out.exists()) { "Intrare nesigură sau duplicată." }
                         out.parentFile?.mkdirs()
                         FileOutputStream(out).use { dest ->
                             val buf = ByteArray(65536)
