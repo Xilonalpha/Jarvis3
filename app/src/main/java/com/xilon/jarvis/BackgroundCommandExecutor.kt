@@ -129,9 +129,7 @@ class BackgroundCommandExecutor(private val context: Context) {
 
         // 1. Custom Voice Macros
         macroStore.findMatch(text)?.let { macro ->
-            val replies = macro.steps.take(6).mapIndexed { i, step ->
-                "${i + 1}) ${executeSingleStep(step).spokenReply}"
-            }
+            val replies = executeSafeChain(macro.steps)
             return BackgroundExecResult(
                 spokenReply = "Macro «${macro.triggerPhrase}»: ${replies.joinToString(" ")}",
                 expectFollowUp = false,
@@ -141,7 +139,7 @@ class BackgroundCommandExecutor(private val context: Context) {
         // 2. Multi-Command Voice Chaining ("aprinde lanterna și dă volumul la 70")
         val chain = CommandChainSplitter.split(text)
         if (chain.size > 1) {
-            val replies = chain.take(6).map { step -> executeSingleStep(step).spokenReply }
+            val replies = executeSafeChain(chain)
             return BackgroundExecResult(
                 spokenReply = replies.joinToString(" "),
                 expectFollowUp = false,
@@ -151,7 +149,24 @@ class BackgroundCommandExecutor(private val context: Context) {
         return executeSingleStep(text)
     }
 
+    private fun executeSafeChain(steps: List<String>): List<String> {
+        val replies = mutableListOf<String>()
+        for ((index, step) in steps.take(6).withIndex()) {
+            if (LocalRiskGuard.classify(step) != ActionRisk.LOW || bridge.isBridgeCommand(step)) {
+                replies += "${index + 1}) Lanț oprit. Execută separat comanda în aplicație și confirmă dacă este necesar."
+                break
+            }
+            val result = executeSingleStep(step)
+            replies += "${index + 1}) ${result.spokenReply}"
+            if (result.expectFollowUp || result.deferredAsync || result.openActivityAction != null || siriDialog.isActive()) break
+        }
+        return replies
+    }
+
     private fun executeSingleStep(text: String): BackgroundExecResult {
+        if (LocalRiskGuard.classify(text) != ActionRisk.LOW) {
+            return BackgroundExecResult("Această comandă necesită confirmare. Deschide aplicația și execut-o separat.")
+        }
         executeFixedStep(text)?.let { return it }
 
         val currentName = JarvisSettings.loadAssistantName(context)

@@ -57,7 +57,7 @@ class LocalBridge(context: Context) {
             q.startsWith("pc ")
     }
 
-    fun execute(command: String): String {
+    fun execute(command: String, pcCommandConfirmed: Boolean = false): String {
         val raw = command.trim()
         val q = raw.lowercase(Locale.ROOT)
         return when {
@@ -70,7 +70,8 @@ class LocalBridge(context: Context) {
             q.startsWith("ha comută ") -> callHomeAssistantService("toggle", raw.substring("ha comută ".length).trim())
             q.startsWith("ha comuta ") -> callHomeAssistantService("toggle", raw.substring("ha comuta ".length).trim())
             q == "pc stare" -> checkPcAgent()
-            q.startsWith("pc ") -> sendPcCommand(raw.substring(3).trim())
+            q.startsWith("pc ") -> if (pcCommandConfirmed) sendPcCommand(raw.substring(3).trim())
+                else "Comanda PC necesită confirmare explicită în aplicație."
             else -> "Comandă bridge necunoscută."
         }
     }

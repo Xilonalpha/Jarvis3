@@ -2030,7 +2030,7 @@ class JarvisController(
         labelPrefix: String? = null,
     ) {
         val capped = steps.map { it.trim() }.filter { it.isNotEmpty() }.take(6)
-        if (capped.isEmpty()) return
+        if (capped.isEmpty() || _state.value.pendingConfirmation != null) return
 
         val results = mutableListOf<String>()
         for ((index, step) in capped.withIndex()) {
@@ -2038,7 +2038,7 @@ class JarvisController(
             if (LocalRiskGuard.requiresConfirmation(risk, _state.value.autoApproveMediumRisk)) {
                 _state.update { it.copy(pendingConfirmation = LocalRiskGuard.buildConfirmation(step, risk)) }
                 results.add("${index + 1}) Confirmare necesară pentru „$step”")
-                continue
+                break
             }
             val out = if (bridge.isBridgeCommand(step)) {
                 worker.execute {
@@ -2050,6 +2050,7 @@ class JarvisController(
                 handleSovereignIntent(step) ?: respond(step) ?: "comandă nerecunoscută local ($step)"
             }
             results.add("${index + 1}) $out")
+            if (bridge.isBridgeCommand(step) || siriDialog.isActive() || _state.value.pendingConfirmation != null) break
         }
 
         val header = if (labelPrefix != null) "$labelPrefix (${capped.size} pași): " else "Executat în lanț (${capped.size} comenzi): "
@@ -2848,6 +2849,12 @@ class JarvisController(
             }
             return
         }
+        if (_state.value.pendingConfirmation != null) {
+            val norm = LocalSovereignBrain.normalizeDiacritics(lower).trim()
+            if (SiriMessagingDialog.isCancelPhrase(norm) || SiriMessagingDialog.isNegativePhrase(norm)) denyPendingAction()
+            deliverLiveVoiceReply(if (_state.value.pendingConfirmation == null) "Acțiune anulată." else "Confirmă sau anulează acțiunea pe ecran.")
+            return
+        }
         // 0. If Siri-style multi-turn WhatsApp/SMS/Gmail/Call dialog is active, route this reply to it first!
         if (siriDialog.isActive()) {
             pendingQuickReplySession = null
@@ -3460,6 +3467,7 @@ class JarvisController(
             _state.update { it.copy(activeTab = JarvisTab.CONSOLE) }
         }
         if (!bypassRiskGate) {
+            if (_state.value.pendingConfirmation != null) return
             val risk = LocalRiskGuard.classify(q, observedScreen)
             if (LocalRiskGuard.requiresConfirmation(risk, _state.value.autoApproveMediumRisk)) {
                 _state.update { it.copy(pendingConfirmation = LocalRiskGuard.buildConfirmation(q, risk)) }
@@ -3538,7 +3546,7 @@ class JarvisController(
             setBusy(true)
             worker.execute {
                 val result = try {
-                    bridge.execute(q)
+                    bridge.execute(q, pcCommandConfirmed = bypassRiskGate)
                 } catch (e: Exception) {
                     "Eroare bridge LAN: ${e.message}"
                 }

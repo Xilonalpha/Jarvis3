@@ -31,7 +31,7 @@
         android:id="@+id/widget_tasks_text"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="Nicio sarcină activă • 100% Offline"
+        android:text="Nicio sarcină activă"
         android:textColor="#B8D8E8"
         android:textSize="11sp"
         android:maxLines="3"
@@ -42,7 +42,7 @@
     <TextView
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:text="100% Offline • 1-Tap Voice"
+        android:text="Comenzi locale • Mod vocal"
         android:textColor="#00FF66"
         android:textSize="10sp"
         android:layout_marginTop="4dp" />

@@ -2,7 +2,7 @@
 31 decembrie 2026 — XilonDev
 Bază: arhiva furnizată xilonalpha-xilon-jarvis (3).zip.
 SHA-256 bază: e2e9deebba819a421de82e31c932c6dc403fc59730e51769da317c141d78191a.
-Fără commit/push GitHub; fără publicare și fără analiză sau modificare de binare. APK-ul din arhiva de intrare NU reprezintă sursa modificată. Arhiva cumulativă păstrează intrările nemodificate; patch-ul conține numai fișierele vizate.
+Remedieri încărcate pe ramura performance-integration, PR #1; main și semnarea de referință păstrate. Fără publicare și fără modificare de binare. APK-ul din arhiva de intrare NU reprezintă sursa modificată. Arhiva cumulativă păstrează intrările nemodificate; patch-ul conține numai fișierele vizate.
 
 ## Implementare
 - NativeInferenceGate: admitere FIFO în interiorul priorităților, max. 4 cereri în așteptare per NativeModel, expirare așteptare, ID unic; anularea nu eliberează owner-ul activ. Toate generate/generateVision/warmUp/load/projector folosesc aceeași poartă per instanță. Watchdog independent de UI; timpul de admitere intră în buget; modelul nu este eliberat cât timp JNI îl folosește.
@@ -39,16 +39,23 @@ M: păstrate remediile AI Studio; cameră/PPG/animații nevalidate fizic.
 N: calculator confirmat prin teste; rutarea suplimentară întărită. Regresia integrală a comenzilor și STT rămâne.
 O: RemoteInput necesită confirmarea ciornei exacte, expirare la 30 s, invalidare la modificarea notificării, consum unic și verificarea aplicației sursă. Eliminat click Send automat la compunerea mesajelor; utilizatorul trimite manual. Testele pe dispozitiv și validarea livrării rămân obligatorii.
 P: Copilot siguranță întărită. Verificarea obiectivelor și suitele injection/UI complete rămân.
-Q: cooldown, macro, tasks, lockscreen, Graphify remediate static; testele Android pe date mock și atomicitate între instanțe rămân.
+Q: cooldown, macro, tasks, lockscreen, Graphify remediate static; lanțurile se opresc la confirmări și cereri LAN/asincrone urmărite. Testele Android pe date mock și atomicitate între instanțe rămân.
 R: limite importuri, UUID și PCM; timeout OCR cu lifecycle, resampling incremental și testele fișierelor corupte rămân.
 S: verificare GGUF și download/rollback; ETag/Content-Range real, checksum și atomicitate perechi VLM/ONNX rămân.
-T: bridge termen citire și confirmări; Android Manifest, pinning/cred stocare, offline strict și widget/tile rămân.
+T: bridge termen citire, PC mutație doar cu confirmare, autentificare intent wake prin token RAM unic; extras inline ignorate. Widget fără afirmație 100% offline, tile reflectă serviciul wake. Pinning, stocare credențiale, limită totală conexiune și cleartext global rămân.
 U: fără modificări vendor; inventar licențe integral rămâne.
 V: mecanisme locale aplicate (admitere, coalescing, indexare separată); benchmark necesar.
-W: teste parțiale Java/Kotlin/Python; build Android/Core/Sherpa pe CI rămân.
+W: teste Java/Kotlin/Python; CI Android/Core/Sherpa trecut pe a041ed1; commiturile ulterioare necesită reverificare.
 X: criterii fizice nevalidate. Nu este dovedită reducerea TTFT p95 sau eliminarea ANR.
-Y/Z: livrare cumulativă sursă + patch + raport; APK actualizat, semnătură și CI nu au fost generate.
+Y/Z: sursa cumulativă și raport în PR #1. APK de test disponibil ca artefact al build-ului verde a041ed1; nu include corecțiile ulterioare. Semnătura efectivă și testul fizic rămân de verificat.
 
 ## Cum se aplică
 Patch-ul: extrage peste rădăcina copiei exacte a sursei primite. Nu șterge datele utilizatorului sau alte repo-uri. Arhiva cumulativă: folosește direct ca bază a unui repo de lucru, dar exclude cache-urile generate (.gradle, app/.cxx, app/build) de la commit/build curat. Nu instala APK-ul vechi din arhivă: nu conține modificările de aici. Rulează CI Android/Core/Sherpa pe ramura autorizată, apoi instalează APK-ul actualizat numai cu semnătură compatibilă.
 Test fizic: comandă YouTube, salut, întrebare GGUF, 30 rulari cold/warm același model, anulare înainte de start/prefill/decode/vision, confirmări mock, mod avion; colectează logcat XilonPerf și TTFT fără conținut privat. Dacă nativul refuză ACK, nu porni altă inferență pe același handle.
+
+## Benchmark pe dispozitiv — fără rezultate fabricate
+Într-un terminal cu adb configurat, pornește capturarea filtrată înainte de fiecare scenariu (nu salvează prompturile):
+```bash
+adb logcat -T 1 -v brief XilonPerf:I '*:S' | python3 tools/benchmark-gguf.py --scenario warm-text-rag-off --expected 30 --output results/warm-text-rag-off
+```
+Efectuează 30 cereri identice ca tip și condiții, apoi oprește fluxul logcat din alt terminal sau rulează captura logcat într-un fișier local filtrat și folosește redirecționare stdin către parser. Înregistrează separat modelul, quantizarea, RAM, temperatură, versiunea Android, configurația și commitul. Repetă pentru cold/warm, voice/text, RAG on/off și baseline pe același dispozitiv. Parserul exportă CSV/JSON doar cu câmpurile numerice și stările permise, exclude cererile fără măsurători din percentile și raportează separat erorile/anulările/măsurătorile lipsă. Proba sintetică a parserului a trecut 5 verificări; nu este benchmark real. Nu combina scenarii sau reporniri de proces într-o singură serie. 

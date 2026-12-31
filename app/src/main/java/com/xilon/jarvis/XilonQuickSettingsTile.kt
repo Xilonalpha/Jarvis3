@@ -12,7 +12,7 @@ class XilonQuickSettingsTile : TileService() {
     override fun onStartListening() {
         super.onStartListening()
         qsTile?.apply {
-            state = Tile.STATE_ACTIVE
+            state = if (WakeWordForegroundService.isRunning) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
             label = "XILON Holo"
             updateTile()
         }
