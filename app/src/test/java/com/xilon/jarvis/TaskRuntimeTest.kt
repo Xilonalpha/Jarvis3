@@ -1,5 +1,6 @@
 package com.xilon.jarvis
 
+import com.jarvis.assistant.voice.SpeechChunks
 import com.jarvis.mobile.core.agent.AgentStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -853,5 +854,283 @@ class TaskRuntimeTest {
             SovereignIntent.PlayMusic("Queen", MusicSource.YOUTUBE),
             LocalSovereignBrain.interpretNaturalCommand(chained.single()),
         )
+    }
+
+    @Test
+    fun liveWebAndNewsParsersAndIntentsWork() {
+        // 1. RSS parsing with CDATA, HTML entities, Google News publisher suffix & deduplication
+        val sampleRss = """
+            <rss><channel><title>Google News</title>
+            <item><title>Descoperire importantă în știință &amp; AI - Digi24</title><source>Digi24</source></item>
+            <item><title><![CDATA[Descoperire importantă în știință & AI - Digi24]]></title><source>Digi24</source></item>
+            <item><title><![CDATA[Misiune spațială nouă lansată azi &#39;Live&#39;]]></title></item>
+            </channel></rss>
+        """.trimIndent()
+        val parsed = LiveWebAndNewsEngine.parseRssHeadlines(sampleRss, defaultSource = "Feed", maxItems = 5)
+        assertEquals(2, parsed.size)
+        assertEquals("Descoperire importantă în știință & AI", parsed[0].title)
+        assertEquals("Digi24", parsed[0].source)
+        assertEquals("Misiune spațială nouă lansată azi 'Live'", parsed[1].title)
+
+        // 2. Weather JSON parsing
+        val sampleWeather = """
+            {"current_condition":[{"temp_C":"18","FeelsLikeC":"17","humidity":"62","windspeedKmph":"11","lang_ro":[{"value":"Parțial înnorat"}]}],
+             "nearest_area":[{"areaName":[{"value":"Cluj-Napoca"}]}],
+             "weather":[{"mintempC":"10","maxtempC":"21"}]}
+        """.trimIndent()
+        val weather = LiveWebAndNewsEngine.parseWttrWeatherJson(sampleWeather, "Cluj")!!
+        assertEquals("Cluj-Napoca", weather.location)
+        assertEquals("18", weather.tempC)
+        assertEquals("Parțial înnorat", weather.descRo)
+        assertEquals("10", weather.minC)
+        assertEquals("21", weather.maxC)
+
+        // 3. Wikipedia summary JSON parsing (accept standard, reject disambiguation)
+        val wikiOk = LiveWebAndNewsEngine.parseWikipediaSummaryJson(
+            """{"type":"standard","title":"România","extract":"România este un stat situat în sud-estul Europei Centrale, pe cursul inferior al Dunării."}"""
+        )
+        assertEquals("România", wikiOk?.first)
+        assertEquals(
+            null,
+            LiveWebAndNewsEngine.parseWikipediaSummaryJson(
+                """{"type":"disambiguation","title":"Test","extract":"Acesta este un termen cu mai multe sensuri diferite și lungi."}"""
+            ),
+        )
+
+        // 4. Natural Romanian live intents
+        assertEquals(
+            SovereignIntent.FetchLiveNews(NewsCategory.WORLD, null),
+            LocalSovereignBrain.interpretNaturalCommand("ce s-a întâmplat în lume"),
+        )
+        assertEquals(
+            SovereignIntent.FetchLiveNews(NewsCategory.TECH, null),
+            LocalSovereignBrain.interpretNaturalCommand("ultimele știri din tehnologie"),
+        )
+        assertEquals(
+            SovereignIntent.FetchLiveNews(NewsCategory.TOP, "Tesla"),
+            LocalSovereignBrain.interpretNaturalCommand("știri despre Tesla"),
+        )
+        assertEquals(
+            SovereignIntent.FetchLiveNews(NewsCategory.TOP, null),
+            LocalSovereignBrain.interpretNaturalCommand("noutăți din România"),
+        )
+        assertEquals(
+            SovereignIntent.FetchWeather("Cluj"),
+            LocalSovereignBrain.interpretNaturalCommand("cum e vremea în Cluj?"),
+        )
+        assertEquals(
+            SovereignIntent.FetchWeather(null),
+            LocalSovereignBrain.interpretNaturalCommand("vremea"),
+        )
+        assertEquals(
+            SovereignIntent.SearchLiveWeb("istoria Sibiului"),
+            LocalSovereignBrain.interpretNaturalCommand("caută pe internet istoria Sibiului"),
+        )
+
+        // 5. Fast GGUF fallback guard preserves KV cache on questions & stays compact
+        assertFalse(GgufCommandFallback.shouldAttemptCommandRescue("ce s-a întâmplat în lume"))
+        assertFalse(GgufCommandFallback.shouldAttemptCommandRescue("cum e vremea?"))
+        assertFalse(GgufCommandFallback.shouldAttemptCommandRescue("spune-mi o poveste scurtă"))
+        assertFalse(GgufCommandFallback.shouldAttemptCommandRescue("ultimele știri"))
+        assertFalse(GgufCommandFallback.shouldAttemptCommandRescue("cât e cursul euro"))
+        assertTrue(GgufCommandFallback.shouldAttemptCommandRescue("bagă blitul"))
+        assertTrue(GgufCommandFallback.shouldAttemptCommandRescue("pune quin pa spotifi"))
+        assertTrue(
+            "Expected compact rescue prompt (<650 chars), got ${GgufCommandFallback.buildPrompt("bagă blitul").length}",
+            GgufCommandFallback.buildPrompt("bagă blitul").length < 650,
+        )
+        assertTrue(LiveWebAndNewsEngine.looksLikeCurrentEventsQuestion("Spune-mi ce s-a întâmplat în lume azi"))
+        assertFalse(LiveWebAndNewsEngine.looksLikeCurrentEventsQuestion("Scrie un poem despre stele"))
+    }
+
+    @Test
+    fun calculatorFixesUnaryPowerPrecedenceAndSmallPrecision() {
+        assertEquals("-4", LocalCalculator.evaluate("-2^2"))
+        assertEquals("4", LocalCalculator.evaluate("(-2)^2"))
+        assertEquals("512", LocalCalculator.evaluate("2^3^2"))
+        assertEquals("0.125", LocalCalculator.evaluate("2^-3"))
+        assertEquals("0.000000001", LocalCalculator.evaluate("1 / 1000000000"))
+    }
+
+    @Test
+    fun siriMessagingDialogRejectsQualifiedAffirmations() {
+        assertFalse(SiriMessagingDialog.isAffirmativePhrase("da dar schimba mesajul"))
+        assertFalse(SiriMessagingDialog.isAffirmativePhrase("da dar modifica"))
+        assertFalse(SiriMessagingDialog.isAffirmativePhrase("da alt mesaj"))
+        assertFalse(SiriMessagingDialog.isAffirmativePhrase("da stai"))
+        assertTrue(SiriMessagingDialog.isChangeMessagePhrase("da dar schimba mesajul"))
+        assertTrue(SiriMessagingDialog.isAffirmativePhrase("da"))
+        assertTrue(SiriMessagingDialog.isAffirmativePhrase("da trimite"))
+        assertTrue(SiriMessagingDialog.isAffirmativePhrase("da te rog"))
+        assertTrue(SiriMessagingDialog.isNegativePhrase("nu mai trimite"))
+    }
+
+    @Test
+    fun notificationCacheScrubsMultilineAndExpandedSensitiveOtps() {
+        assertTrue(LocalNotificationCache.isSensitiveOtp("Codul tău de verificare\neste 482910"))
+        assertTrue(LocalNotificationCache.isSensitiveOtp("Security alert\n2FA code: 913042"))
+        assertTrue(LocalNotificationCache.isSensitiveOtp("Confirmare tranzacție card 1234"))
+        assertTrue(LocalNotificationCache.isSensitiveOtp("CVV bancar 4921"))
+        assertFalse(LocalNotificationCache.isSensitiveOtp("Salut, ne vedem la ora 18?"))
+        assertFalse(LocalNotificationCache.isSensitiveOtp("Ai 2 mesaje noi de la Andrei"))
+    }
+
+    @Test
+    fun bridgeRejectsUserinfoOutOfRangeLanAndFakeLocalDomains() {
+        LocalBridge.validateEndpointUrl("http://192.168.10.20:8123")
+        LocalBridge.validateEndpointUrl("http://172.16.0.5:8123")
+        LocalBridge.validateEndpointUrl("http://10.0.0.15:8123")
+        LocalBridge.validateEndpointUrl("http://jarvis.local:8080")
+        assertThrows(IllegalArgumentException::class.java) {
+            LocalBridge.validateEndpointUrl("http://admin:secret@192.168.1.50:8123")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            LocalBridge.validateEndpointUrl("http://172.32.0.1:8123")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            LocalBridge.validateEndpointUrl("http://192.168.999.1:8123")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            LocalBridge.validateEndpointUrl("http://evil.local.example.com")
+        }
+    }
+
+    @Test
+    fun sovereignBrainBlocksNegatedActionsButPreservesReminders() {
+        assertEquals(null, LocalSovereignBrain.interpretNaturalCommand("nu deschide YouTube"))
+        assertEquals(null, LocalSovereignBrain.interpretNaturalCommand("nu pune muzică"))
+        assertEquals(null, LocalSovereignBrain.interpretNaturalCommand("nu aprinde lanterna"))
+        assertEquals(null, LocalSovereignBrain.interpretNaturalCommand("nu suna pe Andrei"))
+        assertEquals(null, LocalSovereignBrain.interpretNaturalCommand("nu trimite mesaj lui Maria"))
+        assertEquals(
+            SovereignIntent.AddTask("cumpăr pâine"),
+            LocalSovereignBrain.interpretNaturalCommand("nu uita să cumpăr pâine"),
+        )
+    }
+
+    @Test
+    fun inferenceCoordinatorEnforcesPriorityWatchdogAndCancelOwnership() {
+        var now = 1_000L
+        val coordinator = InferenceCoordinator(maxQueueSize = 2, clockMs = { now })
+        assertEquals(InferenceStage.IDLE, coordinator.stage)
+
+        val r1 = coordinator.reserve(InferencePriority.INTERACTIVE, timeoutMs = 5_000L)!!
+        assertTrue(coordinator.isCurrent(r1))
+        assertEquals(InferenceStage.ROUTING, coordinator.stage)
+
+        // Queue a background job then an interactive job; interactive must run before background
+        val rBg = coordinator.reserve(InferencePriority.BACKGROUND, timeoutMs = 10_000L)!!
+        val rFg = coordinator.reserve(InferencePriority.INTERACTIVE, timeoutMs = 10_000L)!!
+        assertEquals(2, coordinator.queueDepth())
+        assertFalse(coordinator.tryActivate(rBg))
+
+        // Watchdog triggers after deadline
+        now = 6_500L
+        assertEquals(r1, coordinator.checkWatchdog())
+        assertEquals(InferenceStage.CANCELLING, coordinator.stage)
+
+        val metrics = NativeInferenceMetrics(
+            tokenizeMs = 12,
+            prefillMs = 80,
+            ttftMs = 95,
+            decodeMs = 200,
+            promptTokens = 40,
+            generatedTokens = 10,
+            cacheHitTokens = 28,
+            cancelled = true,
+        )
+        val t1 = coordinator.complete(r1, metrics)!!
+        assertTrue(t1.timedOut)
+        assertTrue(t1.cancelled)
+        assertTrue(t1.toSafeLogLine().contains("kvHit=28"))
+
+        // Interactive request is activated ahead of background request
+        assertFalse(coordinator.tryActivate(rBg))
+        assertTrue(coordinator.tryActivate(rFg))
+        coordinator.updateStage(rFg, InferenceStage.DECODING)
+        assertEquals(InferenceStage.DECODING, coordinator.stage)
+        val tFg = coordinator.complete(rFg, NativeInferenceMetrics(generatedTokens = 5, decodeMs = 100))!!
+        assertEquals(InferenceStage.COMPLETED, tFg.stage)
+        assertFalse(tFg.cancelled)
+
+        // Cancel background request before activation
+        assertTrue(coordinator.cancel(rBg))
+        assertFalse(coordinator.tryActivate(rBg))
+        assertEquals(InferenceStage.IDLE, coordinator.stage)
+    }
+
+    @Test
+    fun speechChunksHandlesZeroAndNegativeLimitsSafely() {
+        val parts = SpeechChunks.split("text lung de test", first = 0, max = 0)
+        assertTrue(parts.isNotEmpty())
+        assertEquals("textlungdetest", parts.joinToString(""))
+
+        val (first, rest) = SpeechChunks.take("abc def", -5)
+        assertEquals("a", first)
+        assertEquals("bc def", rest)
+    }
+
+    @Test
+    fun biometricSummaryFormatsUnavailableMetricsHonestly() {
+        val summary = BiometricScanSummary(
+            bpm = 72,
+            hrvRmssdMs = null,
+            stressScore = null,
+            stressLabel = "Indisponibil",
+            respiratoryRate = null,
+            signalQualityPercent = 40,
+            durationSec = 12,
+            advice = BiometricPpgLogic.buildAdvice(72, null),
+        )
+        val badge = summary.formatCompactBadge()
+        assertTrue(badge.contains("72 BPM"))
+        assertTrue(badge.contains("HRV N/A"))
+        assertTrue(badge.contains("Stres est. N/A"))
+        assertFalse(badge.contains("32"))
+        assertFalse(badge.contains("34"))
+        assertFalse(badge.contains("15"))
+
+        val spoken = summary.formatSpokenReport()
+        assertTrue(spoken.contains("indisponibilă"))
+        assertFalse(spoken.contains("15 respirații"))
+    }
+
+    @Test
+    fun inferenceExpiredQueueAndRecoveryKeepOwnerUntilAck() {
+        var now = 1000L
+        val c = InferenceCoordinator(clockMs = { now })
+        val active = c.reserve(timeoutMs = 5000)!!
+        val queued = c.reserve(timeoutMs = 1000)!!
+        now = 2100
+        assertFalse(c.tryActivate(queued))
+        assertTrue(c.isCancelled(queued))
+        now = 6000
+        assertEquals(active, c.checkWatchdog())
+        now = 11000
+        assertEquals(null, c.checkWatchdog())
+        assertEquals(InferenceStage.RECOVERING, c.stage)
+        assertEquals(null, c.reserve())
+        assertEquals(active, c.activeRequestId)
+        assertTrue(c.complete(active)!!.cancelled)
+        assertEquals(InferenceStage.IDLE, c.stage)
+    }
+
+    @Test
+    fun shortChatAndUnsafeModelCommandsAbstain() {
+        assertFalse(GgufCommandFallback.shouldAttemptCommandRescue("Salut Jarvis"))
+        assertFalse(GgufCommandFallback.shouldAttemptCommandRescue("Italia este frumoasă"))
+        assertFalse(GgufCommandFallback.shouldAttemptCommandRescue("nu porni lanterna"))
+        assertTrue(GgufCommandFallback.shouldAttemptCommandRescue("bagă blitul"))
+        assertEquals(null, GgufCommandFallback.parseModelOutput("CMD: pc rm -rf /", "deschide ceva"))
+        assertEquals(null, GgufCommandFallback.parseModelOutput("CMD: trimite mesaj lui Ion", "pune ceva"))
+    }
+
+    @Test
+    fun confirmationExpiresAndRequiresUnambiguousAffirmation() {
+        val confirmation = PendingConfirmation(command = "test", risk = ActionRisk.LOW, title = "test", reason = "test", createdAtNanos = 100L)
+        assertFalse(confirmation.isExpired(59_000_000_100L))
+        assertTrue(confirmation.isExpired(60_000_000_100L))
+        assertFalse(SiriMessagingDialog.isAffirmativePhrase("da trimite altceva"))
+        assertTrue(SiriMessagingDialog.isAffirmativePhrase("da te rog"))
     }
 }

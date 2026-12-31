@@ -89,7 +89,17 @@ class KnowledgeBase(private val dir: File) {
 
     private fun parseText(file: File): List<Chunk> {
         val out = ArrayList<Chunk>()
-        file.readText().split("\n\n").forEach { para ->
+        val sb = StringBuilder()
+        val maxChars = 512 * 1024
+        file.bufferedReader(Charsets.UTF_8).use { reader ->
+            val buf = CharArray(8192)
+            while (sb.length < maxChars) {
+                val read = reader.read(buf, 0, minOf(buf.size, maxChars - sb.length))
+                if (read <= 0) break
+                sb.append(buf, 0, read)
+            }
+        }
+        sb.toString().split("\n\n").forEach { para ->
             val t = para.trim()
             if (t.length >= 40) out += toChunks(file.name, t)
         }

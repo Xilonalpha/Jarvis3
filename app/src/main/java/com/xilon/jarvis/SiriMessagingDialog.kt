@@ -151,7 +151,12 @@ class SiriMessagingDialog(
      */
     fun handleTurn(rawInput: String): SiriDialogOutcome {
         val session = activeSession ?: return SiriDialogOutcome.Completed("Nu există un mesaj în curs.")
-        session.updatedAtMs = SystemClock.elapsedRealtime()
+        val nowMs = SystemClock.elapsedRealtime()
+        if (nowMs - session.updatedAtMs > SESSION_TIMEOUT_MS) {
+            activeSession = null
+            return SiriDialogOutcome.Completed("Dialogul a expirat. Repetă comanda dacă vrei să trimiți mesajul.")
+        }
+        session.updatedAtMs = nowMs
 
         val text = rawInput.trim()
         val norm = LocalSovereignBrain.normalizeDiacritics(text.lowercase(Locale.ROOT))
@@ -199,9 +204,6 @@ class SiriMessagingDialog(
 
             Step.CONFIRM_SEND -> {
                 when {
-                    isAffirmativePhrase(norm) -> {
-                        dispatchNow(session)
-                    }
                     isChangeMessagePhrase(norm) -> {
                         session.step = Step.NEED_MESSAGE
                         session.message = ""
@@ -216,8 +218,11 @@ class SiriMessagingDialog(
                         activeSession = null
                         SiriDialogOutcome.Completed("Am anulat trimiterea mesajului.")
                     }
+                    isAffirmativePhrase(norm) -> {
+                        dispatchNow(session)
+                    }
                     else -> {
-                        // User directly dictated a replacement message or said "da trimite-i ..."
+                        // User directly dictated something ambiguous — never send silently!
                         SiriDialogOutcome.Prompt(
                             "Spune «da» ca să trimit, «schimbă mesajul» ca să îl modifici, sau «anulează»."
                         )
@@ -277,7 +282,8 @@ class SiriMessagingDialog(
     private fun advanceAfterContactResolved(session: Session): SiriDialogOutcome {
         val contact = session.contact ?: return SiriDialogOutcome.Completed("Contact indisponibil.")
         if (session.channel == MessagingChannel.CALL) {
-            return dispatchNow(session)
+            session.step = Step.CONFIRM_SEND
+            return SiriDialogOutcome.Prompt("Apel pentru ${contact.displayName} (${contact.phone.orEmpty()}). Confirmi apelul?")
         }
         if (session.message.isBlank()) {
             session.step = Step.NEED_MESSAGE
@@ -294,9 +300,6 @@ class SiriMessagingDialog(
 
     private fun advanceAfterMessageReady(session: Session): SiriDialogOutcome {
         val contact = session.contact ?: return SiriDialogOutcome.Completed("Contact indisponibil.")
-        if (!session.requireConfirmation) {
-            return dispatchNow(session)
-        }
         session.step = Step.CONFIRM_SEND
         val channelText = when (session.channel) {
             MessagingChannel.WHATSAPP -> "Mesaj pe WhatsApp"
@@ -305,7 +308,7 @@ class SiriMessagingDialog(
             MessagingChannel.CALL -> "Apel"
         }
         return SiriDialogOutcome.Prompt(
-            "$channelText pentru ${contact.displayName}: «${session.message}». Îl trimit?"
+            "$channelText pentru ${contact.displayName} (${if (session.channel.requiresEmail) contact.email.orEmpty() else contact.phone.orEmpty()}): «${session.message}». Îl trimit?"
         )
     }
 
@@ -348,19 +351,34 @@ class SiriMessagingDialog(
             return candidates
                 .map { c -> c to LocalContactActions.matchContactScore(qNorm, stem, c.displayName) }
                 .filter { it.second >= 45 }
-                .maxByOrNull { it.second }
-                ?.first
+                .sortedByDescending { it.second }
+                .let { ranked ->
+                    ranked.firstOrNull()?.takeIf { ranked.size == 1 || it.second > ranked[1].second }?.first
+                }
         }
 
-        internal fun isAffirmativePhrase(norm: String): Boolean =
-            norm in setOf(
-                "da", "da trimite", "da trimite l", "da trimitel", "trimite", "trimite l",
-                "ok", "okay", "bine", "sigur", "desigur", "confirm", "confirma",
-                "perfect", "corect", "send", "yes", "da te rog", "trimite acum",
-            ) || norm.startsWith("da ") && !norm.contains("nu ")
+        private val AFFIRMATIVE_BLOCKERS = listOf(
+            "nu ", "dar", "insa", "schimb", "modific", "alt ", "alta ", "altcineva",
+            "corect", "rescri", "stai", "asteapta", "anule", "renunt",
+        )
+
+        internal fun isAffirmativePhrase(norm: String): Boolean {
+            val clean = norm.trim()
+            if (clean.isEmpty()) return false
+            if (clean in setOf(
+                    "da", "da trimite", "da trimite l", "da trimitel", "trimite", "trimite l",
+                    "ok", "okay", "bine", "sigur", "desigur", "confirm", "confirma",
+                    "perfect", "corect", "send", "yes", "da te rog", "trimite acum",
+                )
+            ) {
+                return true
+            }
+            return false
+        }
 
         internal fun isNegativePhrase(norm: String): Boolean =
-            norm in setOf("nu", "nu trimite", "nu il trimite", "no", "stop", "lasa")
+            norm in setOf("nu", "nu trimite", "nu il trimite", "no", "stop", "lasa") ||
+                norm.startsWith("nu ")
 
         internal fun isCancelPhrase(norm: String): Boolean =
             norm in setOf(

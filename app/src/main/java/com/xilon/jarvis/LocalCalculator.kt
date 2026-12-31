@@ -25,8 +25,15 @@ object LocalCalculator {
     }
 
     private fun formatNumber(value: Double): String {
-        val bd = BigDecimal.valueOf(value).setScale(8, RoundingMode.HALF_UP).stripTrailingZeros()
-        return bd.toPlainString()
+        if (value == 0.0) return "0"
+        val bd = BigDecimal.valueOf(value)
+        val absVal = abs(value)
+        val rounded = if (absVal in 0.0..1e-7) {
+            bd.round(java.math.MathContext(10, RoundingMode.HALF_UP))
+        } else {
+            bd.setScale(12, RoundingMode.HALF_UP)
+        }
+        return rounded.stripTrailingZeros().toPlainString()
     }
 
     private class Parser(private val src: String) {
@@ -59,12 +66,12 @@ object LocalCalculator {
         }
 
         private fun parseTerm(): Double {
-            var x = parsePower()
+            var x = parseUnary()
             while (true) {
                 x = when {
-                    consume('*') -> x * parsePower()
+                    consume('*') -> x * parseUnary()
                     consume('/') -> {
-                        val d = parsePower()
+                        val d = parseUnary()
                         require(d != 0.0) { "Împărțire la zero." }
                         x / d
                     }
@@ -73,18 +80,19 @@ object LocalCalculator {
             }
         }
 
-        private fun parsePower(): Double {
-            var x = parseUnary()
-            if (consume('^')) {
-                x = x.pow(parsePower())
-            }
-            return x
-        }
-
         private fun parseUnary(): Double {
             if (consume('+')) return parseUnary()
             if (consume('-')) return -parseUnary()
-            return parsePostfix()
+            return parsePower()
+        }
+
+        private fun parsePower(): Double {
+            var x = parsePostfix()
+            if (consume('^')) {
+                // Allow signed exponents (e.g. 2^-3 = 0.125) and right-associativity (2^3^2 = 512)
+                x = x.pow(parseUnary())
+            }
+            return x
         }
 
         private fun parsePostfix(): Double {

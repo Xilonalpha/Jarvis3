@@ -408,6 +408,10 @@ class WakeWordForegroundService : Service() {
                         silentTimeoutOnMiss = false
                         handlingVoiceSession = false
                         stopSelf()
+                    } else if (err == OfflineListening.ERR_OFFLINE_UNAVAILABLE) {
+                        silentTimeoutOnMiss = false
+                        commandExecutor?.cancelDialog()
+                        speakAndFinish(err, expectFollowUp = false)
                     } else {
                         handleFollowUpMiss()
                     }
@@ -459,6 +463,7 @@ class WakeWordForegroundService : Service() {
                     Intent.FLAG_ACTIVITY_CLEAR_TOP
             )
             putExtra(EXTRA_WAKE_TRIGGERED, true)
+            putExtra(EXTRA_WAKE_LAUNCH_TOKEN, issueWakeLaunchToken())
             putExtra(EXTRA_UI_ACTION, action)
             putExtra(EXTRA_FROM_BACKGROUND_SERVICE, true)
         }
@@ -582,6 +587,25 @@ class WakeWordForegroundService : Service() {
         const val ACTION_STOP = "com.aistudio.xilonholo.jrvs.action.STOP_WAKE_SERVICE"
         const val ACTION_RELOAD_WAKE = "com.aistudio.xilonholo.jrvs.action.RELOAD_WAKE_SERVICE"
         const val EXTRA_WAKE_TRIGGERED = "extra_wake_triggered"
+        const val EXTRA_WAKE_LAUNCH_TOKEN = "extra_wake_launch_token"
+        private val wakeLaunchLock = Any()
+        private var wakeLaunchToken: String? = null
+        private var wakeLaunchExpiry: Long = 0L
+
+        private fun issueWakeLaunchToken(): String = synchronized(wakeLaunchLock) {
+            java.util.UUID.randomUUID().toString().also {
+                wakeLaunchToken = it
+                wakeLaunchExpiry = android.os.SystemClock.elapsedRealtime() + 15_000L
+            }
+        }
+
+        internal fun consumeWakeLaunchToken(candidate: String?): Boolean = synchronized(wakeLaunchLock) {
+            if (candidate == null || candidate != wakeLaunchToken ||
+                android.os.SystemClock.elapsedRealtime() >= wakeLaunchExpiry) return@synchronized false
+            wakeLaunchToken = null
+            wakeLaunchExpiry = 0L
+            true
+        }
         const val EXTRA_WAKE_KEYWORD = "extra_wake_keyword"
         const val EXTRA_WAKE_INLINE_COMMAND = "extra_wake_inline_command"
         const val EXTRA_FROM_BACKGROUND_SERVICE = "extra_from_background_service"

@@ -83,17 +83,23 @@ object ModelStore {
         val target = modelDirectory(context).apply { mkdirs() }
         val safeName = canonicalFilename(displayName)
         val destination = File(target, safeName)
-        val temporary = File(target, "$safeName.part")
+        val temporary = File(target, "$safeName.${java.util.UUID.randomUUID()}.part")
+        val gguf = safeName.endsWith(".gguf", true)
+        val limit = if (gguf) 12L * 1024 * 1024 * 1024 else 512L * 1024 * 1024
         try {
             context.contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(temporary).use { output ->
                     val buffer = ByteArray(8192)
                     var total = 0L
-                    while (true) { val n = input.read(buffer); if (n < 0) break; total += n; require(total <= 512L * 1024 * 1024) { "Model too large" }; output.write(buffer, 0, n) }
+                    while (true) { val n = input.read(buffer); if (n < 0) break; total += n; require(total <= limit) { "Model too large" }; output.write(buffer, 0, n) }
                     output.fd.sync()
                 }
             } ?: error("Android could not open the selected file.")
             require(temporary.length() > 0L) { "The selected file is empty." }
+            if (gguf) {
+                val magic = ByteArray(4)
+                require(temporary.inputStream().use { it.read(magic) } == 4 && String(magic, Charsets.US_ASCII) == "GGUF") { "Invalid GGUF header." }
+            }
             moveIntoPlace(temporary, destination)
             destination
         } catch (error: Throwable) {

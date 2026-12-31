@@ -125,9 +125,7 @@ class BackgroundCommandExecutor(private val context: Context) {
 
         // 1. Custom Voice Macros
         macroStore.findMatch(text)?.let { macro ->
-            val replies = macro.steps.take(6).mapIndexed { i, step ->
-                "${i + 1}) ${executeSingleStep(step).spokenReply}"
-            }
+            val replies = executeSafeChain(macro.steps)
             return BackgroundExecResult(
                 spokenReply = "Macro «${macro.triggerPhrase}»: ${replies.joinToString(" ")}",
                 expectFollowUp = false,
@@ -137,7 +135,7 @@ class BackgroundCommandExecutor(private val context: Context) {
         // 2. Multi-Command Voice Chaining ("aprinde lanterna și dă volumul la 70")
         val chain = CommandChainSplitter.split(text)
         if (chain.size > 1) {
-            val replies = chain.take(6).map { step -> executeSingleStep(step).spokenReply }
+            val replies = executeSafeChain(chain)
             return BackgroundExecResult(
                 spokenReply = replies.joinToString(" "),
                 expectFollowUp = false,
@@ -147,30 +145,43 @@ class BackgroundCommandExecutor(private val context: Context) {
         return executeSingleStep(text)
     }
 
+    private fun executeSafeChain(steps: List<String>): List<String> {
+        val replies = mutableListOf<String>()
+        for ((index, step) in steps.take(6).withIndex()) {
+            if (LocalRiskGuard.classify(step) != ActionRisk.LOW || bridge.isBridgeCommand(step)) {
+                replies += "${index + 1}) Lanț oprit. Execută separat comanda în aplicație și confirmă dacă este necesar."
+                break
+            }
+            val result = executeSingleStep(step)
+            replies += "${index + 1}) ${result.spokenReply}"
+            if (result.expectFollowUp || result.deferredAsync || result.openActivityAction != null || siriDialog.isActive()) break
+        }
+        return replies
+    }
+
     private fun executeSingleStep(text: String): BackgroundExecResult {
+        if (LocalRiskGuard.classify(text) != ActionRisk.LOW) {
+            return BackgroundExecResult("Această comandă necesită confirmare. Deschide aplicația și execut-o separat.")
+        }
         executeFixedStep(text)?.let { return it }
 
         val currentName = JarvisSettings.loadAssistantName(context)
         val activeModel = NativeModelRegistry.activeModel
         if (activeModel != null && onAsyncExecResult != null && GgufCommandFallback.shouldAttemptCommandRescue(text)) {
             bgWorker.execute {
+                val prefs = NativeModelRegistry.activePrefs
+                val ctx = if (prefs.contextPreset in listOf(512, 1024, 2048)) prefs.contextPreset else 1024
+                val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(2)
                 val rescuedCmd = GgufCommandFallback.rescueCommandWithModel(
                     model = activeModel,
                     rawInput = text,
-                    decodeThreads = 3,
-                    batchThreads = 4,
-                    contextSize = 1024,
+                    decodeThreads = (cores / 2).coerceIn(2, 4),
+                    batchThreads = (cores * 3 / 4).coerceIn(3, 6),
+                    contextSize = ctx,
+                    priority = InferencePriority.BACKGROUND,
                 )
                 val finalResult = if (rescuedCmd != null) {
-                    val risk = LocalRiskGuard.classify(rescuedCmd)
-                    if (risk == ActionRisk.HIGH) {
-                        BackgroundExecResult(
-                            "Am interpretat comanda «$rescuedCmd», dar necesită confirmare din aplicație pentru siguranță."
-                        )
-                    } else {
-                        executeFixedStep(rescuedCmd)
-                            ?: BackgroundExecResult(conversationalOfflineReply(text, currentName))
-                    }
+                    BackgroundExecResult("Am interpretat comanda «$rescuedCmd». Deschide aplicația și confirmă înainte de execuție.")
                 } else {
                     BackgroundExecResult(conversationalOfflineReply(text, currentName))
                 }
@@ -395,6 +406,46 @@ class BackgroundCommandExecutor(private val context: Context) {
                 .edit().putString("keywords", updatedKeywords).apply()
             WakeWordForegroundService.reloadConfig(context)
             BackgroundExecResult("Perfect! De acum mă numesc $savedName. Mă poți striga cu $savedName sau Hey $savedName.")
+        }
+        is SovereignIntent.FetchLiveNews -> {
+            bgWorker.execute {
+                val res = LiveWebAndNewsEngine.fetchNews(category = intent.category, query = intent.query, maxItems = 4)
+                    ?.summaryText
+                    ?: "Nu am putut prelua știrile acum. Verifică conexiunea la internet."
+                if (onAsyncExecResult != null) {
+                    onAsyncExecResult?.invoke(BackgroundExecResult(res))
+                } else {
+                    onAsyncSpokenMessage?.invoke(res)
+                }
+            }
+            BackgroundExecResult("", deferredAsync = true)
+        }
+        is SovereignIntent.FetchWeather -> {
+            val city = intent.city ?: memory.allEntries()["oras"] ?: memory.allEntries()["oraș"] ?: "Bucuresti"
+            bgWorker.execute {
+                val res = LiveWebAndNewsEngine.fetchWeather(city)
+                    ?.summaryText
+                    ?: "Nu am putut obține vremea pentru $city acum. Verifică conexiunea la internet."
+                if (onAsyncExecResult != null) {
+                    onAsyncExecResult?.invoke(BackgroundExecResult(res))
+                } else {
+                    onAsyncSpokenMessage?.invoke(res)
+                }
+            }
+            BackgroundExecResult("", deferredAsync = true)
+        }
+        is SovereignIntent.SearchLiveWeb -> {
+            bgWorker.execute {
+                val res = LiveWebAndNewsEngine.fetchWebSummary(intent.query)
+                    ?.summaryText
+                    ?: "Nu am găsit rezultate live pentru „${intent.query}”."
+                if (onAsyncExecResult != null) {
+                    onAsyncExecResult?.invoke(BackgroundExecResult(res))
+                } else {
+                    onAsyncSpokenMessage?.invoke(res)
+                }
+            }
+            BackgroundExecResult("", deferredAsync = true)
         }
     }
 

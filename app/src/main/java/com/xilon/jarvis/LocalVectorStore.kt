@@ -74,6 +74,7 @@ class LocalVectorStore(private val appContext: Context) : SQLiteOpenHelper(
                 content TEXT NOT NULL,
                 normalized_content TEXT NOT NULL,
                 embedding BLOB NOT NULL,
+                embedder_id TEXT NOT NULL DEFAULT 'legacy:unknown',
                 created_at INTEGER NOT NULL,
                 FOREIGN KEY(doc_id) REFERENCES rag_documents(doc_id) ON DELETE CASCADE
             )
@@ -90,13 +91,43 @@ class LocalVectorStore(private val appContext: Context) : SQLiteOpenHelper(
             )
             """.trimIndent()
         )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS rag_meta (
+                meta_key TEXT PRIMARY KEY,
+                meta_value TEXT NOT NULL
+            )
+            """.trimIndent()
+        )
+        createPendingQueue(db)
+    }
+
+    private fun createPendingQueue(db: SQLiteDatabase) {
+        db.execSQL("""
+            CREATE TABLE IF NOT EXISTS rag_pending (
+                doc_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                category TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+        """.trimIndent())
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        db.execSQL("DROP TABLE IF EXISTS rag_chunks_fts")
-        db.execSQL("DROP TABLE IF EXISTS rag_chunks")
-        db.execSQL("DROP TABLE IF EXISTS rag_documents")
-        onCreate(db)
+        // Non-destructive migration: preserve indexed user memories and documents across versions.
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS rag_meta (
+                meta_key TEXT PRIMARY KEY,
+                meta_value TEXT NOT NULL
+            )
+            """.trimIndent()
+        )
+        if (oldVersion < 3) {
+            db.execSQL("ALTER TABLE rag_chunks ADD COLUMN embedder_id TEXT NOT NULL DEFAULT 'legacy:unknown'")
+            createPendingQueue(db)
+        }
     }
 
     /**
@@ -109,6 +140,16 @@ class LocalVectorStore(private val appContext: Context) : SQLiteOpenHelper(
         category: String,
         text: String,
     ): Int {
+        return upsertDocumentInternal(docId, title, category, text, fromQueue = false)
+    }
+
+    private fun upsertDocumentInternal(
+        docId: String,
+        title: String,
+        category: String,
+        text: String,
+        fromQueue: Boolean,
+    ): Int {
         val cleanDocId = docId.trim().take(120)
         val cleanTitle = title.trim().ifEmpty { cleanDocId }.take(120)
         val cleanCategory = category.trim().lowercase(Locale.ROOT).ifEmpty { CATEGORY_NOTE }
@@ -117,10 +158,20 @@ class LocalVectorStore(private val appContext: Context) : SQLiteOpenHelper(
         val chunks = LocalVectorEngine.chunkText(text)
         if (chunks.isEmpty()) return 0
 
+        // Embedding/normalization may take much longer than inserts. Do not hold the write lock during inference.
+        val prepared = chunks.mapIndexed { idx, chunk ->
+            val combined = if (idx == 0 && !chunk.contains(cleanTitle, ignoreCase = true)) "$cleanTitle: $chunk" else chunk
+            LocalVectorEngine.normalize(combined) to embedActive(combined)
+        }
         val now = System.currentTimeMillis()
         val db = writableDatabase
         db.beginTransaction()
         try {
+            if (fromQueue) {
+                val stillPending = db.rawQuery("SELECT 1 FROM rag_pending WHERE doc_id = ?", arrayOf(cleanDocId))
+                    .use { it.moveToFirst() }
+                if (!stillPending) return 0
+            }
             deleteDocumentInternal(db, cleanDocId)
 
             val docValues = ContentValues().apply {
@@ -134,13 +185,7 @@ class LocalVectorStore(private val appContext: Context) : SQLiteOpenHelper(
             db.insertOrThrow("rag_documents", null, docValues)
 
             chunks.forEachIndexed { idx, chunk ->
-                val combinedForIndex = if (idx == 0 && !chunk.contains(cleanTitle, ignoreCase = true)) {
-                    "$cleanTitle: $chunk"
-                } else {
-                    chunk
-                }
-                val normalized = LocalVectorEngine.normalize(combinedForIndex)
-                val vectorBytes = LocalVectorEngine.toBytes(embedActive(combinedForIndex))
+                val (normalized, vector) = prepared[idx]
 
                 val chunkValues = ContentValues().apply {
                     put("doc_id", cleanDocId)
@@ -149,7 +194,8 @@ class LocalVectorStore(private val appContext: Context) : SQLiteOpenHelper(
                     put("category", cleanCategory)
                     put("content", chunk)
                     put("normalized_content", normalized)
-                    put("embedding", vectorBytes)
+                    put("embedding", LocalVectorEngine.toBytes(vector.vector))
+                    put("embedder_id", vector.identity)
                     put("created_at", now)
                 }
                 val rowId = db.insertOrThrow("rag_chunks", null, chunkValues)
@@ -159,14 +205,54 @@ class LocalVectorStore(private val appContext: Context) : SQLiteOpenHelper(
                     put("source_title", LocalVectorEngine.normalize(cleanTitle))
                     put("normalized_content", normalized)
                 }
-                db.insert("rag_chunks_fts", null, ftsValues)
+                db.insertOrThrow("rag_chunks_fts", null, ftsValues)
             }
 
+            if (fromQueue) db.delete("rag_pending", "doc_id = ?", arrayOf(cleanDocId))
             db.setTransactionSuccessful()
             return chunks.size
         } finally {
             db.endTransaction()
         }
+    }
+
+    /** Persist the bounded conversation backlog before scheduling CPU work. */
+    fun enqueueConversation(docId: String, title: String, text: String): Boolean {
+        require(docId.length in 1..120 && title.isNotBlank() && text.isNotBlank())
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val count = db.rawQuery("SELECT COUNT(*) FROM rag_pending", null).use {
+                if (it.moveToFirst()) it.getInt(0) else 0
+            }
+            if (count >= 128) return false
+            val cv = ContentValues().apply {
+                put("doc_id", docId)
+                put("title", title.take(120))
+                put("category", CATEGORY_CONVERSATION)
+                put("content", text)
+                put("created_at", System.currentTimeMillis())
+            }
+            db.insertOrThrow("rag_pending", null, cv)
+            db.setTransactionSuccessful()
+            return true
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /** Commit chunks, FTS and queue acknowledgement together. Process death leaves the job queued. */
+    fun drainPending(maxJobs: Int = 128): Int {
+        var done = 0
+        repeat(maxJobs.coerceIn(1, 128)) {
+            if (Thread.currentThread().isInterrupted) return done
+            val row = readableDatabase.rawQuery(
+                "SELECT doc_id, title, category, content FROM rag_pending ORDER BY created_at, doc_id LIMIT 1", null,
+            ).use { c -> if (c.moveToFirst()) List(4) { c.getString(it) } else null } ?: return done
+            val chunks = upsertDocumentInternal(row[0], row[1], row[2], row[3], fromQueue = true)
+            if (chunks > 0) done++ else return done
+        }
+        return done
     }
 
     /**
@@ -184,7 +270,8 @@ class LocalVectorStore(private val appContext: Context) : SQLiteOpenHelper(
 
         val queryTokens = LocalVectorEngine.tokenize(trimmed)
         if (queryTokens.isEmpty()) return emptyList()
-        val queryVec = embedActive(trimmed)
+        val queryEmbedding = embedActive(trimmed)
+        val hashQuery by lazy { LocalVectorEngine.embed(trimmed) }
 
         val db = readableDatabase
         val ftsMatchedIds = queryFtsIds(db, queryTokens)
@@ -192,9 +279,10 @@ class LocalVectorStore(private val appContext: Context) : SQLiteOpenHelper(
         val whereClause = if (!categoryFilter.isNullOrBlank()) "WHERE category = ?" else ""
         val whereArgs = if (!categoryFilter.isNullOrBlank()) arrayOf(categoryFilter.lowercase(Locale.ROOT)) else null
 
-        val hits = ArrayList<VectorSearchHit>()
+        val topK = limit.coerceIn(1, 20)
+        val topHits = java.util.PriorityQueue<VectorSearchHit>(topK + 1, compareBy<VectorSearchHit> { it.score })
         db.rawQuery(
-            "SELECT id, doc_id, source_title, category, content, normalized_content, embedding FROM rag_chunks $whereClause",
+            "SELECT id, doc_id, source_title, category, content, normalized_content, embedding, embedder_id FROM rag_chunks $whereClause",
             whereArgs,
         ).use { c ->
             while (c.moveToNext()) {
@@ -207,15 +295,14 @@ class LocalVectorStore(private val appContext: Context) : SQLiteOpenHelper(
                 val blob = c.getBlob(6)
 
                 val chunkVec = LocalVectorEngine.fromBytes(blob)
-                val vecScore = if (chunkVec.size == queryVec.size) {
-                    LocalVectorEngine.cosineSimilarity(queryVec, chunkVec)
-                } else {
-                    // Gracefully degrade to fast 256D similarity if chunk hasn't been re-indexed to 384D yet
-                    if (chunkVec.size == LocalVectorEngine.DIMENSIONS) {
-                        LocalVectorEngine.cosineSimilarity(LocalVectorEngine.embed(trimmed), chunkVec)
-                    } else {
-                        0f
-                    }
+                val identity = c.getString(7)
+                // Dimensions alone do not establish that vectors share an embedding space.
+                val vecScore = when {
+                    identity == queryEmbedding.identity && chunkVec.size == queryEmbedding.vector.size ->
+                        LocalVectorEngine.cosineSimilarity(queryEmbedding.vector, chunkVec)
+                    identity == HASH_ID && chunkVec.size == LocalVectorEngine.DIMENSIONS ->
+                        LocalVectorEngine.cosineSimilarity(hashQuery, chunkVec)
+                    else -> 0f // Legacy/other neural model: lexical retrieval stays available.
                 }
                 val lexScore = LocalVectorEngine.lexicalOverlapScore(queryTokens, normContent)
                 val finalScore = LocalVectorEngine.hybridScore(
@@ -224,23 +311,24 @@ class LocalVectorStore(private val appContext: Context) : SQLiteOpenHelper(
                     ftsMatched = id in ftsMatchedIds,
                 )
 
-                if (finalScore >= minScore) {
-                    hits += VectorSearchHit(
-                        docId = docId,
-                        sourceTitle = title,
-                        category = cat,
-                        content = content,
-                        score = finalScore,
-                        vectorScore = vecScore,
-                        lexicalScore = lexScore,
+                if (finalScore >= minScore && (topHits.size < topK || finalScore > (topHits.peek()?.score ?: 0f))) {
+                    topHits.offer(
+                        VectorSearchHit(
+                            docId = docId,
+                            sourceTitle = title,
+                            category = cat,
+                            content = content,
+                            score = finalScore,
+                            vectorScore = vecScore,
+                            lexicalScore = lexScore,
+                        )
                     )
+                    if (topHits.size > topK) topHits.poll()
                 }
             }
         }
 
-        return hits
-            .sortedByDescending { it.score }
-            .take(limit.coerceIn(1, 20))
+        return topHits.toList().sortedByDescending { it.score }
     }
 
     fun listDocuments(limit: Int = 60): List<IndexedDocumentSummary> {
@@ -285,28 +373,36 @@ class LocalVectorStore(private val appContext: Context) : SQLiteOpenHelper(
      * embedder (e.g. upgrading existing 256D chunks to 384D ONNX Neural vectors).
      */
     fun reindexMismatchedChunks(maxChunks: Int = 250): Int {
-        val targetDim = NeuralEmbedder.activeDimensions(appContext)
-        val expectedBytes = targetDim * 4
-        val toUpdate = ArrayList<Triple<Long, String, String>>()
-
+        val target = embedActive("Xilon semantic index")
+        // A temporarily failing installed neural model must not trigger downgrade of the whole database.
+        if (target.identity == HASH_ID && NeuralEmbedder.isInstalled(appContext)) return 0
+        val expectedBytes = target.vector.size * 4
+        data class ChunkToUpdate(val id: Long, val index: Int, val title: String, val content: String)
+        val toUpdate = ArrayList<ChunkToUpdate>()
         readableDatabase.rawQuery(
-            "SELECT id, source_title, content, length(embedding) FROM rag_chunks WHERE length(embedding) != ? LIMIT ?",
-            arrayOf(expectedBytes.toString(), maxChunks.toString()),
+            "SELECT id, chunk_index, source_title, content FROM rag_chunks WHERE embedder_id != ? OR length(embedding) != ? ORDER BY id LIMIT ?",
+            arrayOf(target.identity, expectedBytes.toString(), maxChunks.coerceIn(1, 1000).toString()),
         ).use { c ->
-            while (c.moveToNext()) {
-                toUpdate += Triple(c.getLong(0), c.getString(1), c.getString(2))
-            }
+            while (c.moveToNext()) toUpdate += ChunkToUpdate(c.getLong(0), c.getInt(1), c.getString(2), c.getString(3))
         }
-        if (toUpdate.isEmpty()) return 0
-
+        val prepared = toUpdate.mapNotNull { chunk ->
+            val combined = if (chunk.index == 0 && !chunk.content.contains(chunk.title, ignoreCase = true))
+                "${chunk.title}: ${chunk.content}" else chunk.content
+            val vector = embedActive(combined)
+            // Do not label failed ONNX inference as belonging to the neural model.
+            if (vector.identity == target.identity && vector.vector.size == target.vector.size)
+                chunk.id to vector else null
+        }
+        if (prepared.isEmpty()) return 0
         val db = writableDatabase
         var updated = 0
         db.beginTransaction()
         try {
-            for ((id, title, content) in toUpdate) {
-                val combined = if (!content.contains(title, ignoreCase = true)) "$title: $content" else content
-                val bytes = LocalVectorEngine.toBytes(embedActive(combined))
-                val cv = ContentValues().apply { put("embedding", bytes) }
+            for ((id, vector) in prepared) {
+                val cv = ContentValues().apply {
+                    put("embedding", LocalVectorEngine.toBytes(vector.vector))
+                    put("embedder_id", vector.identity)
+                }
                 updated += db.update("rag_chunks", cv, "id = ?", arrayOf(id.toString()))
             }
             db.setTransactionSuccessful()
@@ -339,12 +435,11 @@ class LocalVectorStore(private val appContext: Context) : SQLiteOpenHelper(
         ).use { c ->
             while (c.moveToNext()) oldDocIds += c.getString(0)
         }
-        if (oldDocIds.isEmpty()) return 0
-
         val db = writableDatabase
         var removed = 0
         db.beginTransaction()
         try {
+            db.delete("rag_pending", "category = ? AND created_at < ?", arrayOf(CATEGORY_CONVERSATION, cutoff.toString()))
             oldDocIds.forEach { id ->
                 if (deleteDocumentInternal(db, id)) removed++
             }
@@ -355,14 +450,15 @@ class LocalVectorStore(private val appContext: Context) : SQLiteOpenHelper(
         return removed
     }
 
-    private fun embedActive(text: String): FloatArray =
-        NeuralEmbedder.embed(appContext, text) ?: LocalVectorEngine.embed(text)
+    private fun embedActive(text: String): NeuralEmbedder.TaggedEmbedding =
+        NeuralEmbedder.embedTagged(appContext, text) ?: NeuralEmbedder.TaggedEmbedding(LocalVectorEngine.embed(text), HASH_ID)
 
     fun deleteDocument(docId: String): Boolean {
         val db = writableDatabase
         db.beginTransaction()
         return try {
-            val deleted = deleteDocumentInternal(db, docId)
+            val pending = db.delete("rag_pending", "doc_id = ?", arrayOf(docId)) > 0
+            val deleted = deleteDocumentInternal(db, docId) || pending
             db.setTransactionSuccessful()
             deleted
         } finally {
@@ -374,6 +470,7 @@ class LocalVectorStore(private val appContext: Context) : SQLiteOpenHelper(
         val db = writableDatabase
         db.beginTransaction()
         try {
+            db.delete("rag_pending", null, null)
             db.delete("rag_chunks_fts", null, null)
             db.delete("rag_chunks", null, null)
             db.delete("rag_documents", null, null)
@@ -411,7 +508,7 @@ class LocalVectorStore(private val appContext: Context) : SQLiteOpenHelper(
                 val docId = "file:${file.name}"
                 if (docId !in existingIds && file.length() in 3..(512 * 1024)) {
                     runCatching {
-                        val content = file.readText()
+                        val content = readBoundedUtf8(file, 512 * 1024)
                         if (content.isNotBlank()) {
                             upsertDocument(docId, file.name, CATEGORY_DOCUMENT, content)
                         }
@@ -419,6 +516,19 @@ class LocalVectorStore(private val appContext: Context) : SQLiteOpenHelper(
                 }
             }
         }
+    }
+
+    private fun readBoundedUtf8(file: File, maxChars: Int): String {
+        val sb = StringBuilder()
+        file.bufferedReader(Charsets.UTF_8).use { reader ->
+            val buf = CharArray(8192)
+            while (sb.length < maxChars) {
+                val read = reader.read(buf, 0, minOf(buf.size, maxChars - sb.length))
+                if (read <= 0) break
+                sb.append(buf, 0, read)
+            }
+        }
+        return sb.toString()
     }
 
     private fun queryFtsIds(db: SQLiteDatabase, tokens: List<String>): Set<Long> {
@@ -458,7 +568,8 @@ class LocalVectorStore(private val appContext: Context) : SQLiteOpenHelper(
 
     companion object {
         const val DB_NAME = "xilon_vector_rag.db"
-        const val DB_VERSION = 1
+        const val DB_VERSION = 3
+        private val HASH_ID = "hash:v1:d${LocalVectorEngine.DIMENSIONS}"
 
         const val CATEGORY_MEMORY = "memory"
         const val CATEGORY_PROFILE = "profile"

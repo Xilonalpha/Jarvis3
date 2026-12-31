@@ -21,10 +21,9 @@ data class LlmPreferences(
                 "Explică clar, cu exemple utile, fără răspunsuri robotice sau refuzuri inutile."
 
         const val DEFAULT_SYSTEM_PROMPT =
-            "Ești Jarvis, un asistent AI inteligent, prietenos și bine informat care rulează local pe telefon. " +
-                "Numele tău este Jarvis și te prezinți mereu cu acest nume. " +
-                "Poartă conversații naturale, cursive și detaliate în limba română (sau în limba utilizatorului), folosind din plin toate cunoștințele tale generale despre istorie, geografie, știință, cultură, tehnologie, filosofie și viața de zi cu zi. " +
-                "Explică clar, cu exemple utile, fără răspunsuri robotice sau refuzuri inutile."
+            "Ești Jarvis, asistent AI rapid și inteligent care rulează local pe telefon. " +
+                "Răspunde natural, clar și util în română (sau limba utilizatorului), fără fluff sau refuzuri inutile. " +
+                "Când primești blocul [Date live], bazează-te direct pe el."
 
         fun sanitizeAssistantName(raw: String?): String {
             val cleaned = raw.orEmpty()
@@ -43,10 +42,9 @@ data class LlmPreferences(
 
         fun buildDefaultSystemPrompt(assistantName: String): String {
             val name = sanitizeAssistantName(assistantName)
-            return "Ești $name, un asistent AI inteligent, prietenos și bine informat care rulează local pe telefon. " +
-                "Numele tău este $name și te prezinți mereu cu acest nume. " +
-                "Poartă conversații naturale, cursive și detaliate în limba română (sau în limba utilizatorului), folosind din plin toate cunoștințele tale generale despre istorie, geografie, știință, cultură, tehnologie, filosofie și viața de zi cu zi. " +
-                "Explică clar, cu exemple utile, fără răspunsuri robotice sau refuzuri inutile."
+            return "Ești $name, asistent AI rapid și inteligent care rulează local pe telefon. " +
+                "Răspunde natural, clar și util în română (sau limba utilizatorului), fără fluff sau refuzuri inutile. " +
+                "Când primești blocul [Date live], bazează-te direct pe el."
         }
 
         fun isDefaultPrompt(prompt: String?, currentName: String = DEFAULT_ASSISTANT_NAME): Boolean {
@@ -56,7 +54,10 @@ data class LlmPreferences(
                 trimmed == LEGACY_XILON_SYSTEM_PROMPT ||
                 trimmed == DEFAULT_SYSTEM_PROMPT ||
                 trimmed == buildDefaultSystemPrompt(currentName) ||
-                trimmed.startsWith("Ești ") && trimmed.contains("un asistent AI inteligent, prietenos și bine informat care rulează local pe telefon.")
+                (trimmed.startsWith("Ești ") && (
+                    trimmed.contains("un asistent AI inteligent, prietenos și bine informat care rulează local pe telefon.") ||
+                        trimmed.contains("asistent AI rapid și inteligent care rulează local pe telefon.")
+                    ))
         }
 
         fun migrateIfLegacy(prompt: String?, assistantName: String = DEFAULT_ASSISTANT_NAME): String {

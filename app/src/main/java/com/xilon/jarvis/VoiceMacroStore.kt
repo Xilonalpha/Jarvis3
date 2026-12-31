@@ -7,7 +7,7 @@ import java.util.Locale
 import java.util.UUID
 
 data class VoiceMacro(
-    val id: String = UUID.randomUUID().toString().take(8),
+    val id: String = UUID.randomUUID().toString(),
     val triggerPhrase: String,
     val steps: List<String>,
 )
@@ -55,7 +55,7 @@ class VoiceMacroStore(context: Context) {
                     if (trigger.isNotEmpty() && steps.isNotEmpty()) {
                         add(
                             VoiceMacro(
-                                id = obj.optString("id").ifBlank { UUID.randomUUID().toString().take(8) },
+                                id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
                                 triggerPhrase = trigger,
                                 steps = steps,
                             )
@@ -69,6 +69,7 @@ class VoiceMacroStore(context: Context) {
     fun upsert(triggerPhrase: String, steps: List<String>): VoiceMacro {
         val cleanTrigger = triggerPhrase.trim().trim('"', '„', '”', '«', '»', '.', ',', ' ')
         val cleanSteps = steps.map { it.trim() }.filter { it.isNotEmpty() }
+        require(cleanSteps.size <= MAX_STEPS) { "Maximum $MAX_STEPS acțiuni per macro." }
         require(cleanTrigger.isNotEmpty()) { "Fraza de activare lipsește." }
         require(cleanSteps.isNotEmpty()) { "Specifică cel puțin o acțiune pentru macro." }
 
@@ -77,6 +78,7 @@ class VoiceMacroStore(context: Context) {
             LocalSovereignBrain.normalizeDiacritics(it.triggerPhrase.lowercase(Locale.ROOT)) == normTarget
         }
         val created = VoiceMacro(triggerPhrase = cleanTrigger, steps = cleanSteps)
+        require(existing.size < MAX_MACROS) { "Limita de $MAX_MACROS macro-uri a fost atinsă." }
         saveAll(existing + created)
         return created
     }
@@ -91,13 +93,13 @@ class VoiceMacroStore(context: Context) {
 
     fun deleteByTrigger(query: String): Boolean {
         val normQ = LocalSovereignBrain.normalizeDiacritics(query.trim().lowercase(Locale.ROOT))
+        if (normQ.length < 2) return false
         val current = all()
-        val next = current.filterNot {
-            val nt = LocalSovereignBrain.normalizeDiacritics(it.triggerPhrase.lowercase(Locale.ROOT))
-            nt == normQ || nt.contains(normQ)
+        val matches = current.filter {
+            LocalSovereignBrain.normalizeDiacritics(it.triggerPhrase.lowercase(Locale.ROOT)) == normQ
         }
-        if (next.size == current.size) return false
-        saveAll(next)
+        if (matches.size != 1) return false
+        saveAll(current.filterNot { it.id == matches.single().id })
         return true
     }
 
@@ -130,5 +132,7 @@ class VoiceMacroStore(context: Context) {
     companion object {
         private const val KEY_MACROS = "macros_json"
         private const val KEY_SEEDED = "seeded_v1"
+        private const val MAX_MACROS = 30
+        private const val MAX_STEPS = 8
     }
 }

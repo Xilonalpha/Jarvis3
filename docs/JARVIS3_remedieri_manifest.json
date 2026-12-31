@@ -1,0 +1,161 @@
+{
+  "source_archive": "xilonalpha-xilon-jarvis (3).zip",
+  "source_archive_sha256": "e2e9deebba819a421de82e31c932c6dc403fc59730e51769da317c141d78191a",
+  "changes": [
+    {
+      "path": ".github/workflows/tests.yml",
+      "old_sha256": "b46072f8b7827754a35b6c7182fd965482910d684ab6961f2b80dedb9b9a9542",
+      "new_sha256": "6b4bde3e62d3c67c9ca5501f0bc0b583de19cfacfb3474a419865181ecd1292a"
+    },
+    {
+      "path": "app/src/main/cpp/bridge.cpp",
+      "old_sha256": "da9f25389e083db435fa464a18fd016da89ab74f67c973b492093dbab024ff2e",
+      "new_sha256": "21b05360fdf731e703bbb7ffac03fa5e009eb93804c7e2ae3d17bd0fb6b2762c"
+    },
+    {
+      "path": "app/src/main/java/com/jarvis/ai/memory/ModelStore.kt",
+      "old_sha256": "8aa829ce1bc1c9d9068a9da253a3fe113bf7713ec9dcf82dceda4f1d6ea31b7e",
+      "new_sha256": "5cd5863713ca9bad5e801f1a30556539513561139a4f01bad590531383ff648d"
+    },
+    {
+      "path": "app/src/main/java/com/xilon/jarvis/BackgroundCommandExecutor.kt",
+      "old_sha256": "c10a76ac0f438705940520bffeeaec8269128193dd91dba7681228fef1c54446",
+      "new_sha256": "46071e305677d91e44c484d401ca1da2fd2a68f53cf1247c65367124cca5d06b"
+    },
+    {
+      "path": "app/src/main/java/com/xilon/jarvis/GgufCommandFallback.kt",
+      "old_sha256": "24ffb5ce672bdaf8c0180346d5f4b6e9da847b2d8d6ece1275ca4d9bac0cca32",
+      "new_sha256": "4db50e0c42ec81b48e3bc11c0c0132488757b2aa0ccb7dbff68762adabd8956b"
+    },
+    {
+      "path": "app/src/main/java/com/xilon/jarvis/GraphifyAnalyzer.kt",
+      "old_sha256": "75fb1b3bc673b4734b9e13e299add9c7ca1cfd7345aa0f4cf529c32e7fc91de2",
+      "new_sha256": "600ebbb86519f8bda04fae4f086e1c00f2aadb81a2759812e66b0edf6a774a9f"
+    },
+    {
+      "path": "app/src/main/java/com/xilon/jarvis/InAppModelDownloader.kt",
+      "old_sha256": "9f8dd307559dc839c6c827f8905176238c070676119e0648c1a08ea07dbb1287",
+      "new_sha256": "6c9903e8347bf0cfd9b0ac70afbc124502414dc6bd11fe445a859f99e172a2e9"
+    },
+    {
+      "path": "app/src/main/java/com/xilon/jarvis/InferenceCoordinator.kt",
+      "old_sha256": "192f9dbf4b540958c1b5371a09ee1294748353ae355d65e1d3108e6fc93763e4",
+      "new_sha256": "0ed05ce05e61cddcd087ac5a64562dceebf4c0aff5c9cd3ae1cd2c9889523cb3"
+    },
+    {
+      "path": "app/src/main/java/com/xilon/jarvis/LocalBridge.kt",
+      "old_sha256": "f136d5157d59184686b3c3193177803372cb765d5419bda2d3a6a56d695cad00",
+      "new_sha256": "489295588e39d738bbf20b364a2a5cb0ff64f1ba2c007a7a33ec866fecf7ffea"
+    },
+    {
+      "path": "app/src/main/java/com/xilon/jarvis/LocalKnowledge.kt",
+      "old_sha256": "9ca634da06e4eadac41944741bd9e946c613642a1edc81dfe833c38c26a3b21a",
+      "new_sha256": "2383b0090ac3d443248b0b1e78eb74421282b40847f89967c7929b46ed6fdc61"
+    },
+    {
+      "path": "app/src/main/java/com/xilon/jarvis/LocalRiskGuard.kt",
+      "old_sha256": "452fd1a2f0fef47ce5a9d5c66c73f6167c4cf5a9ca46070d86062a4eb856b3b0",
+      "new_sha256": "d1dfb0bab7b7755f16ef89207da91f3a9702fb131c31fada579ffce5be0a45eb"
+    },
+    {
+      "path": "app/src/main/java/com/xilon/jarvis/LocalScreen.kt",
+      "old_sha256": "12bfdb12aa5f3f959632860551283dc743927968e5e1b9d7ceff14308a0d6292",
+      "new_sha256": "04836031f55bc858c4ef7818a54f9e117b14fdfe670b1c661628c27ee5880d18"
+    },
+    {
+      "path": "app/src/main/java/com/xilon/jarvis/LocalTasksVault.kt",
+      "old_sha256": "58fe1249421039852aa94f7e4c9b2dc68f1f7ae29d3b57e7580f6afed2484ce9",
+      "new_sha256": "fe3142dc426bf5f3ecfe55ac4a7eef7c582e56f6bcdf16b2b66e9cd7800c5c53"
+    },
+    {
+      "path": "app/src/main/java/com/xilon/jarvis/LocalTriggerEngine.kt",
+      "old_sha256": "1c66cab220ca08d4ed20ca524df9265f4828f68fe1aa9ae5ac630e44f8e1bf00",
+      "new_sha256": "4f5b37b993cf62571ec1a51fa10c90065a0e334f209a4befb72c0942a58841f0"
+    },
+    {
+      "path": "app/src/main/java/com/xilon/jarvis/LocalVectorStore.kt",
+      "old_sha256": "e9427267c56e9bf4827cd6e2b02ce6e2786bcc3236064936d521aadda6091ae8",
+      "new_sha256": "5ed58385653acea74733e11e99ab80797685bca20fcd22010e91b94c88149321"
+    },
+    {
+      "path": "app/src/main/java/com/xilon/jarvis/LockscreenActionQueue.kt",
+      "old_sha256": "e1d158221a0078b9e29bf6fd39f92fb7e9d2e18a2f0c05f1b47a80adf6dfad54",
+      "new_sha256": "b8fe1a7e7d6c74a584a2c084e0d7d46e8b85eea031c83fb05324f7b722881520"
+    },
+    {
+      "path": "app/src/main/java/com/xilon/jarvis/MemoryConsolidator.kt",
+      "old_sha256": "7cdc52cd281e7cc696c87b3785aed8e84bc9a18ba689f73c43e3e52e76b7ebe2",
+      "new_sha256": "9346845096bd6f69a44c87c5f9fd7f02161e08ec99b3f8d5338336847a6830de"
+    },
+    {
+      "path": "app/src/main/java/com/xilon/jarvis/NativeInferenceGate.java",
+      "old_sha256": null,
+      "new_sha256": "bc638777cca2c4e39b1964e2827a3b9e11b7cf790eab6e3556701ad7eda16b5c"
+    },
+    {
+      "path": "app/src/main/java/com/xilon/jarvis/NativeModel.kt",
+      "old_sha256": "12065052d7f7f7e831e2e084f0f425aea6ed597e3db94a8b2c88fe728c853fed",
+      "new_sha256": "6538c9086691bfe917f12164729065c3420bd677dddbc7e0b673a30ee0377496"
+    },
+    {
+      "path": "app/src/main/java/com/xilon/jarvis/NeuralEmbedder.kt",
+      "old_sha256": "00f7e97068a34218f7ccff9608fb6a8f98b22d74229005d9379e3f5cf4fc34aa",
+      "new_sha256": "61d57a454ded18c15f61c74d2595e6d785130fcb7e649fbabf2a4e89a2f6bbf4"
+    },
+    {
+      "path": "app/src/main/java/com/xilon/jarvis/OsCopilotEngine.kt",
+      "old_sha256": "815f8bcb15cbf4fd0c8d6cfb6592c6990b9338a1892469579db3c201c4c6cb72",
+      "new_sha256": "07fba03add440d943c51733369d59f0f97d730e9961fc1e51f39d5522c044ecb"
+    },
+    {
+      "path": "app/src/main/java/com/xilon/jarvis/ShareToBrainIngestor.kt",
+      "old_sha256": "9038e32e13649b2e5e524727a247c2d77737f9ef30de3e802159b56e2d317ff3",
+      "new_sha256": "a2febe9b6fc5f27f19fe8ddb54099ecfdc420a1185890632e00812fcb73f1cb6"
+    },
+    {
+      "path": "app/src/main/java/com/xilon/jarvis/SiriMessagingDialog.kt",
+      "old_sha256": "c239ac5b905fbe7ac778151ef55fab7dd44d8ead139410443c259db1cee55993",
+      "new_sha256": "a39a6aaff7a74883e6ab802b65c871fecea70a09d5938dc9e6801e1f9215565c"
+    },
+    {
+      "path": "app/src/main/java/com/xilon/jarvis/VoiceMacroStore.kt",
+      "old_sha256": "fae56f930b2b55999506e2125fd1fb779605b80a23971a24fb0ddbb374b68f2c",
+      "new_sha256": "cbf0104dccc3dd123ae7c2ec24d6169621290e82ec1fe1100490dab4599b060b"
+    },
+    {
+      "path": "app/src/main/java/com/xilon/jarvis/ui/JarvisController.kt",
+      "old_sha256": "6e26aa22ecd126c846f67f3439d55b3425929ab9397aa29f7d341cc75b8b3bc4",
+      "new_sha256": "c19b5870dec7bc717d57c3d3a9a8112d40a073d7bc55d6d054bf210a6704842e"
+    },
+    {
+      "path": "app/src/test/java/com/xilon/jarvis/TaskRuntimeTest.kt",
+      "old_sha256": "4a9344ce53df9aa4b6171ef12a46ce00579a755c46602b5b7dfae612e85718bc",
+      "new_sha256": "ae42d1d3419005d05d1e949b36e6899cbe8ef9e5af0319e70958bd0498190075"
+    },
+    {
+      "path": "docs/JARVIS3_REMEDIERI_A-Z.md",
+      "old_sha256": null,
+      "new_sha256": "b19f7d45c966ebfd23e0e9ae8aeaea6d9147fa91ed63d0914b9700a34fe8fb68"
+    },
+    {
+      "path": "tools/InferenceCoreSelfTest.kt",
+      "old_sha256": null,
+      "new_sha256": "1608e63498940bc2443b759c3b5eba6d77bd5b9119c003be8951e2580892d355"
+    },
+    {
+      "path": "tools/NativeInferenceGateSelfTest.java",
+      "old_sha256": null,
+      "new_sha256": "d139eadd852193580107afff0563835d81d6f85c6793d2db42f7b4555a495c67"
+    },
+    {
+      "path": "tools/RoutingSelfTest.kt",
+      "old_sha256": null,
+      "new_sha256": "de984a19ef02c920dfcfdadc649c4dad096f426abb8c6a928610ba671d60a384"
+    },
+    {
+      "path": "tools/test-native-gate.sh",
+      "old_sha256": null,
+      "new_sha256": "06803e9a7d46d3f666ed9078678e553961523f4d83be599e31b13fa8b1c93be4"
+    }
+  ]
+}

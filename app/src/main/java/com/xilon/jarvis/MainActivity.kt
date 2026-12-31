@@ -225,8 +225,14 @@ class MainActivity : ComponentActivity() {
     private fun handleWakeLaunchIntent(intent: Intent?) {
         if (intent == null || !::controller.isInitialized) return
         if (intent.getBooleanExtra(WakeWordForegroundService.EXTRA_WAKE_TRIGGERED, false)) {
+            val valid = WakeWordForegroundService.consumeWakeLaunchToken(
+                intent.getStringExtra(WakeWordForegroundService.EXTRA_WAKE_LAUNCH_TOKEN)
+            )
+            intent.removeExtra(WakeWordForegroundService.EXTRA_WAKE_LAUNCH_TOKEN)
+            intent.removeExtra(WakeWordForegroundService.EXTRA_WAKE_TRIGGERED)
+            intent.removeExtra(WakeWordForegroundService.EXTRA_WAKE_INLINE_COMMAND)
+            if (!valid) return
             val kw = intent.getStringExtra(WakeWordForegroundService.EXTRA_WAKE_KEYWORD)
-            val inlineCmd = intent.getStringExtra(WakeWordForegroundService.EXTRA_WAKE_INLINE_COMMAND)
             val fromBg = intent.getBooleanExtra(WakeWordForegroundService.EXTRA_FROM_BACKGROUND_SERVICE, false)
             val uiAction = intent.getStringExtra(WakeWordForegroundService.EXTRA_UI_ACTION)
             intent.removeExtra(WakeWordForegroundService.EXTRA_WAKE_TRIGGERED)
@@ -243,7 +249,7 @@ class MainActivity : ComponentActivity() {
                     mode = VoiceVisualMode.CAMERA_HOLOGRAM,
                     triggeredByWakeWord = true,
                     wakeKeyword = kw,
-                    inlineCommand = inlineCmd,
+                    inlineCommand = null,
                     fromBackgroundService = fromBg,
                 )
             }

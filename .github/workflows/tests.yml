@@ -10,3 +10,10 @@ jobs:
           python-version: '3.12'
       - run: python -m compileall -q core integrations jarvis.py
       - run: python -m unittest discover -s tests -v
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: bash tools/test-native-gate.sh
+      - run: bash tools/test-download-resume.sh
+      - run: python tools/test-rag-schema.py

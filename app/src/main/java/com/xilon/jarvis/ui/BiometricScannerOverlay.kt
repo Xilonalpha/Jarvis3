@@ -120,7 +120,13 @@ fun BiometricScannerOverlay(
             var surfaceTexture: SurfaceTexture? = null
             var pendingRequest: SurfaceRequest? = null
 
+            @Volatile
+            var disposed: Boolean = false
+            var preview: Preview? = null
+            var analysis: ImageAnalysis? = null
+
             fun tryFulfill() {
+                if (disposed) return
                 val req = pendingRequest ?: return
                 val st = surfaceTexture ?: return
                 pendingRequest = null
@@ -161,14 +167,21 @@ fun BiometricScannerOverlay(
     }
 
     DisposableEffect(lifecycleOwner) {
+        cameraHolder.disposed = false
         val future = ProcessCameraProvider.getInstance(context)
         future.addListener(
             {
+                if (cameraHolder.disposed) return@addListener
                 runCatching {
                     val provider = future.get()
+                    if (cameraHolder.disposed) return@addListener
                     cameraHolder.provider = provider
                     val preview = Preview.Builder().build()
                     preview.setSurfaceProvider { req ->
+                        if (cameraHolder.disposed) {
+                            req.willNotProvideSurface()
+                            return@setSurfaceProvider
+                        }
                         cameraHolder.pendingRequest?.willNotProvideSurface()
                         cameraHolder.pendingRequest = req
                         cameraHolder.tryFulfill()
@@ -180,44 +193,59 @@ fun BiometricScannerOverlay(
 
                     analysis.setAnalyzer(analysisExecutor) { imageProxy ->
                         try {
+                            if (cameraHolder.disposed) return@setAnalyzer
                             val rgb = BiometricFrameExtractor.extractCenterRoiRgbMeans(imageProxy)
-                            if (rgb != null) {
+                            if (rgb != null && !cameraHolder.disposed) {
                                 val nextReading = session.onFrame(
                                     timestampMs = SystemClock.elapsedRealtime(),
                                     redMean = rgb.first,
                                     greenMean = rgb.second,
                                     blueMean = rgb.third,
                                 )
-                                mainExecutor.execute { reading = nextReading }
+                                mainExecutor.execute {
+                                    if (!cameraHolder.disposed) {
+                                        reading = nextReading
+                                    }
+                                }
                             }
                         } finally {
                             imageProxy.close()
                         }
                     }
 
-                    provider.unbindAll()
+                    cameraHolder.preview?.let { runCatching { provider.unbind(it) } }
+                    cameraHolder.analysis?.let { runCatching { provider.unbind(it) } }
                     val boundCamera = provider.bindToLifecycle(
                         lifecycleOwner,
                         CameraSelector.DEFAULT_BACK_CAMERA,
                         preview,
                         analysis,
                     )
+                    cameraHolder.preview = preview
+                    cameraHolder.analysis = analysis
                     cameraHolder.camera = boundCamera
                     boundCamera.cameraControl.enableTorch(torchEnabled)
                     cameraError = null
                 }.onFailure { err ->
-                    cameraError = "Cameră indisponibilă: ${err.message}"
+                    if (!cameraHolder.disposed) {
+                        cameraError = "Cameră indisponibilă: ${err.message}"
+                    }
                 }
             },
             mainExecutor,
         )
 
         onDispose {
+            cameraHolder.disposed = true
             runCatching { cameraHolder.camera?.cameraControl?.enableTorch(false) }
             cameraHolder.camera = null
             cameraHolder.pendingRequest?.willNotProvideSurface()
             cameraHolder.pendingRequest = null
-            runCatching { cameraHolder.provider?.unbindAll() }
+            val provider = cameraHolder.provider
+            cameraHolder.preview?.let { runCatching { provider?.unbind(it) } }
+            cameraHolder.analysis?.let { runCatching { provider?.unbind(it) } }
+            cameraHolder.preview = null
+            cameraHolder.analysis = null
         }
     }
 
@@ -508,22 +536,22 @@ fun BiometricScannerOverlay(
                         else -> AlertRed
                     }
                     BiometricMetricTile(
-                        title = "NIVEL STRES",
+                        title = "STRES (EST.)",
                         value = reading.stressScore?.let { "$it/100" } ?: "--",
-                        subtitle = reading.stressLabel,
+                        subtitle = if (reading.stressScore != null) "${reading.stressLabel} • neclinic" else "Necesită HRV",
                         accent = stressAccent,
                         modifier = Modifier.weight(1f),
                     )
                     BiometricMetricTile(
                         title = "RESPIRAȚIE",
                         value = reading.respiratoryRate?.let { "$it /min" } ?: "--",
-                        subtitle = "Ritm RSA",
+                        subtitle = "Ritm RSA est.",
                         accent = NominalGreen,
                         modifier = Modifier.weight(1f),
                     )
                 }
 
-                // Placement Guide or Final Diagnostic Card
+                // Placement Guide or Final Optical Summary Card
                 val summary = reading.summary
                 Surface(
                     color = if (summary != null) NominalGreen.copy(alpha = 0.14f) else ElevatedPanel,
@@ -539,7 +567,7 @@ fun BiometricScannerOverlay(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Text(
-                            text = if (summary != null) "Raport Biometric Salvat în Memorie & RAG ✓" else "Ghid Senzor Optic",
+                            text = if (summary != null) "Estimare Optică PPG Salvată ✓ (nu este diagnostic)" else "Ghid Senzor Optic",
                             style = MaterialTheme.typography.labelLarge,
                             color = if (summary != null) NominalGreen else ElectricCyan,
                         )
@@ -586,17 +614,17 @@ fun BiometricScannerOverlay(
                     onClick = {
                         val currentBpm = reading.bpm
                         if (reading.summary == null && currentBpm != null && reading.progress >= 0.50f) {
-                            val hrv = reading.hrvRmssdMs ?: 34
-                            val (sScore, sLabel) = BiometricPpgLogic.computeStressScore(currentBpm, hrv)
+                            val hrv = reading.hrvRmssdMs
+                            val stressPair = hrv?.let { BiometricPpgLogic.computeStressScore(currentBpm, it) }
                             val manualSummary = BiometricScanSummary(
                                 bpm = currentBpm,
                                 hrvRmssdMs = hrv,
-                                stressScore = sScore,
-                                stressLabel = sLabel,
-                                respiratoryRate = reading.respiratoryRate ?: 15,
+                                stressScore = stressPair?.first,
+                                stressLabel = stressPair?.second ?: "Indisponibil",
+                                respiratoryRate = reading.respiratoryRate,
                                 signalQualityPercent = reading.signalQualityPercent,
                                 durationSec = (reading.progress * 12f).roundToInt().coerceAtLeast(1),
-                                advice = BiometricPpgLogic.buildAdvice(currentBpm, sScore),
+                                advice = BiometricPpgLogic.buildAdvice(currentBpm, stressPair?.first),
                             )
                             reportedSummary = true
                             torchEnabled = false

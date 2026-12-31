@@ -11,13 +11,6 @@ import android.speech.SpeechRecognizer
 class OfflineListening(private val context: Context) : AutoCloseable {
     private var engine: SpeechRecognizer? = null
 
-    /**
-     * Remembers when on-device `ro-RO` recognition isn't installed on the phone so we immediately
-     * fall back to the standard system `SpeechRecognizer` instead of looping on error 12/13/2.
-     */
-    @Volatile
-    private var fallbackToSystemRecognizer = false
-
     fun listen(
         result: (String) -> Unit,
         error: (String) -> Unit,
@@ -36,10 +29,9 @@ class OfflineListening(private val context: Context) : AutoCloseable {
             onRms = onRms,
             onReady = onReady,
             onSpeechEnd = onSpeechEnd,
-            preferOffline = preferOffline && !fallbackToSystemRecognizer,
+            preferOffline = preferOffline,
             farFieldMode = farFieldMode,
             languageTag = languageTag,
-            allowFallbackRetry = preferOffline && !fallbackToSystemRecognizer,
         )
     }
 
@@ -53,12 +45,11 @@ class OfflineListening(private val context: Context) : AutoCloseable {
         preferOffline: Boolean,
         farFieldMode: Boolean,
         languageTag: String,
-        allowFallbackRetry: Boolean,
     ) {
         close()
         val recognizer = createBestRecognizer(preferOffline)
         if (recognizer == null) {
-            error("Serviciul de recunoaștere vocală Android nu este disponibil pe acest dispozitiv.")
+            error(if (preferOffline) ERR_OFFLINE_UNAVAILABLE else "Serviciul de recunoaștere vocală Android nu este disponibil pe acest dispozitiv.")
             return
         }
         try {
@@ -103,26 +94,14 @@ class OfflineListening(private val context: Context) : AutoCloseable {
                     close()
                     onRms?.invoke(0f)
 
-                    // If on-device ro-RO pack is missing/unavailable, auto-fallback cleanly without pausing!
-                    val isOfflinePackError = code == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
-                        code == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ||
-                        code == SpeechRecognizer.ERROR_NETWORK ||
-                        code == SpeechRecognizer.ERROR_NETWORK_TIMEOUT ||
-                        code == SpeechRecognizer.ERROR_SERVER
-                    if (allowFallbackRetry && isOfflinePackError) {
-                        fallbackToSystemRecognizer = true
-                        startInternal(
-                            result = result,
-                            error = error,
-                            onPartial = onPartial,
-                            onRms = onRms,
-                            onReady = onReady,
-                            onSpeechEnd = onSpeechEnd,
-                            preferOffline = false,
-                            farFieldMode = farFieldMode,
-                            languageTag = languageTag,
-                            allowFallbackRetry = false,
-                        )
+                    if (preferOffline && code in setOf(
+                            SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+                            SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE,
+                            SpeechRecognizer.ERROR_NETWORK,
+                            SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
+                            SpeechRecognizer.ERROR_SERVER,
+                        )) {
+                        error(ERR_OFFLINE_UNAVAILABLE)
                         return
                     }
 
@@ -171,8 +150,10 @@ class OfflineListening(private val context: Context) : AutoCloseable {
 
     private fun createBestRecognizer(preferOffline: Boolean): SpeechRecognizer? {
         return try {
-            if (preferOffline && Build.VERSION.SDK_INT >= 31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(context)) {
-                SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+            if (preferOffline) {
+                if (Build.VERSION.SDK_INT >= 31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(context))
+                    SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+                else null
             } else if (SpeechRecognizer.isRecognitionAvailable(context)) {
                 SpeechRecognizer.createSpeechRecognizer(context)
             } else if (Build.VERSION.SDK_INT >= 31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(context)) {
@@ -206,6 +187,7 @@ class OfflineListening(private val context: Context) : AutoCloseable {
     }
 
     companion object {
+        const val ERR_OFFLINE_UNAVAILABLE = "STT offline indisponibil. Instalează pachetul local de limbă sau selectează explicit STT Auto."
         const val ERR_NO_MATCH = "NO_MATCH"
         const val ERR_SPEECH_TIMEOUT = "SPEECH_TIMEOUT"
         const val ERR_RECOGNIZER_BUSY = "RECOGNIZER_BUSY"

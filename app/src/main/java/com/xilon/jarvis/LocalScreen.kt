@@ -271,6 +271,13 @@ class LocalScreen : AccessibilityService() {
     @Volatile
     private var indexedOcrBounds: Map<Int, Pair<String, Rect>> = emptyMap()
 
+    @Volatile
+    private var indexedAtMs: Long = 0L
+
+    @Volatile
+    private var indexedPackageName: String = ""
+    @Volatile private var indexedWindowId: Int = -1
+
     override fun onServiceConnected() {
         active = this
     }
@@ -424,6 +431,9 @@ class LocalScreen : AccessibilityService() {
         val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             ?: findFirstEditable(root)
             ?: return "Nu am găsit niciun câmp de text activ pe ecran."
+        if (focused.isPassword) {
+            return "Introducerea automată este blocată în câmpuri de parolă."
+        }
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
@@ -438,6 +448,7 @@ class LocalScreen : AccessibilityService() {
         while (queue.isNotEmpty() && scanned < 150) {
             val n = queue.removeFirst()
             scanned++
+            if (n.isPassword) continue
             if (n.isEditable && n.isVisibleToUser && n.isEnabled) return n
             for (i in 0 until minOf(n.childCount, 25)) {
                 if (queue.size >= 150) break
@@ -777,6 +788,9 @@ class LocalScreen : AccessibilityService() {
 
         indexedNodes = nodeMap
         indexedOcrBounds = emptyMap()
+        indexedAtMs = SystemClock.elapsedRealtime()
+        indexedPackageName = pkg
+        indexedWindowId = root.windowId
         return UiTreeSnapshot(
             packageName = pkg,
             elements = elements,
@@ -912,9 +926,21 @@ class LocalScreen : AccessibilityService() {
         }
     }
 
+    private fun isIndexSnapshotFresh(): Boolean {
+        val age = SystemClock.elapsedRealtime() - indexedAtMs
+        if (indexedAtMs == 0L || age < 0L || age > 5_000L) return false
+        val root = rootInActiveWindow ?: return false
+        val currentPkg = root.packageName?.toString().orEmpty()
+        return currentPkg.isNotEmpty() && currentPkg == indexedPackageName && root.windowId == indexedWindowId
+    }
+
     private fun clickIndexedNode(index: Int): String {
+        if (!isIndexSnapshotFresh()) {
+            return "Elementul [#$index] a expirat (fereastra s-a schimbat). Recitește ecranul."
+        }
         val node = indexedNodes[index]
         if (node != null) {
+            if (!node.refresh() || !node.isVisibleToUser || !node.isEnabled || node.isPassword) return "Elementul [#$index] nu mai este valid."
             var target: AccessibilityNodeInfo? = node
             var hops = 0
             while (target != null && !target.isClickable && hops < 4) {
@@ -926,12 +952,6 @@ class LocalScreen : AccessibilityService() {
                 if (target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                     return "Am apăsat [#$index] „$label”."
                 }
-            }
-            // Fallback: tap center of node bounds via Accessibility gesture
-            val rect = Rect()
-            node.getBoundsInScreen(rect)
-            if (rect.width() > 4 && rect.height() > 4 && tapPoint(rect.exactCenterX(), rect.exactCenterY())) {
-                return "Am atins coordonata [#$index] „$label”."
             }
             return "Nu am putut apăsa elementul [#$index]."
         }
@@ -958,7 +978,14 @@ class LocalScreen : AccessibilityService() {
     }
 
     private fun typeIntoIndexedNode(index: Int, text: String): String {
-        val node = indexedNodes[index] ?: return setFocusedInputText(text)
+        if (!isIndexSnapshotFresh()) {
+            return "Elementul [#$index] a expirat (fereastra s-a schimbat). Recitește ecranul."
+        }
+        val node = indexedNodes[index] ?: return "Elementul [#$index] nu mai este disponibil pe ecran."
+        if (!node.refresh() || !node.isEditable || !node.isVisibleToUser || !node.isEnabled) return "Câmpul [#$index] nu mai este valid."
+        if (node.isPassword) {
+            return "Introducerea automată este blocată în câmpuri de parolă."
+        }
         node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         val args = Bundle().apply {
@@ -968,7 +995,7 @@ class LocalScreen : AccessibilityService() {
         return if (ok) {
             "Am introdus „${text.take(70)}” în câmpul [#$index]."
         } else {
-            setFocusedInputText(text)
+            "Câmpul [#$index] nu a acceptat introducerea textului."
         }
     }
 

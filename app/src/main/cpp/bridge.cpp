@@ -4,6 +4,7 @@
 #include <llava.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <ctime>
@@ -15,6 +16,12 @@ namespace {
 
 std::once_flag g_backend_init;
 
+using SteadyClock = std::chrono::steady_clock;
+
+int64_t ms_since(SteadyClock::time_point start, SteadyClock::time_point end) {
+    return std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count());
+}
+
 struct ModelSession {
     llama_model* model = nullptr;
     llama_context* ctx = nullptr;
@@ -23,12 +30,61 @@ struct ModelSession {
     int n_ctx = 0;
     int n_batch = 512;
     int n_gpu_layers = 0;
+    std::mutex session_lock;
     std::atomic<bool> abort_flag{false};
+    std::atomic<uint64_t> active_session_id{0};
+    std::atomic<uint64_t> aborted_session_id{0};
+
+    // Monotonic per-stage telemetry for the most recent request (no private text stored)
+    std::atomic<int64_t> last_tokenize_ms{0};
+    std::atomic<int64_t> last_prefill_ms{0};
+    std::atomic<int64_t> last_ttft_ms{0};
+    std::atomic<int64_t> last_decode_ms{0};
+    std::atomic<int64_t> last_prompt_tokens{0};
+    std::atomic<int64_t> last_generated_tokens{0};
+    std::atomic<int64_t> last_cache_hit_tokens{0};
+    std::atomic<int64_t> last_cancelled{0};
+
+    void reset_metrics() {
+        last_tokenize_ms.store(0, std::memory_order_relaxed);
+        last_prefill_ms.store(0, std::memory_order_relaxed);
+        last_ttft_ms.store(0, std::memory_order_relaxed);
+        last_decode_ms.store(0, std::memory_order_relaxed);
+        last_prompt_tokens.store(0, std::memory_order_relaxed);
+        last_generated_tokens.store(0, std::memory_order_relaxed);
+        last_cache_hit_tokens.store(0, std::memory_order_relaxed);
+        last_cancelled.store(0, std::memory_order_relaxed);
+    }
+
+    bool is_aborted() const {
+        if (abort_flag.load(std::memory_order_relaxed)) return true;
+        const uint64_t cur = active_session_id.load(std::memory_order_relaxed);
+        return cur != 0 && aborted_session_id.load(std::memory_order_relaxed) == cur;
+    }
+
+    bool begin_session(uint64_t session_id) {
+        std::lock_guard<std::mutex> guard(session_lock);
+        abort_flag.store(false, std::memory_order_relaxed);
+        active_session_id.store(session_id, std::memory_order_relaxed);
+        if (session_id != 0 && aborted_session_id.load(std::memory_order_relaxed) == session_id) {
+            abort_flag.store(true, std::memory_order_relaxed);
+            last_cancelled.store(1, std::memory_order_relaxed);
+            return false;
+        }
+        return true;
+    }
+
+    void invalidate_kv() {
+        if (ctx != nullptr) {
+            llama_kv_self_clear(ctx);
+        }
+        kv_tokens.clear();
+    }
 };
 
 bool abort_callback(void* user_data) {
     auto* session = reinterpret_cast<ModelSession*>(user_data);
-    return session && session->abort_flag.load(std::memory_order_relaxed);
+    return session && session->is_aborted();
 }
 
 void fail(JNIEnv* e, const char* msg) {
@@ -58,7 +114,7 @@ bool ensure_context(ModelSession* session, int requested_ctx, int decode_threads
         auto cp = llama_context_default_params();
         cp.n_ctx = target_ctx;
         cp.n_batch = std::min(target_ctx, 512);
-        cp.n_ubatch = std::min<uint32_t>(cp.n_batch, 256);
+        cp.n_ubatch = std::min<uint32_t>(cp.n_batch, 512);
         cp.n_threads = d_threads;
         cp.n_threads_batch = b_threads;
         cp.no_perf = true;
@@ -101,7 +157,7 @@ bool decode_slice(
     int offset = 0;
     bool ok = true;
     while (offset < count) {
-        if (session->abort_flag.load(std::memory_order_relaxed)) {
+        if (session->is_aborted()) {
             ok = false;
             break;
         }
@@ -248,12 +304,14 @@ std::string strip_think_and_stops(const std::string& raw, bool* hit_stop) {
     std::string cleaned = raw;
 
     size_t t_start = cleaned.find("<think>");
-    if (t_start != std::string::npos) {
+    while (t_start != std::string::npos) {
         size_t t_end = cleaned.find("</think>", t_start);
         if (t_end != std::string::npos) {
             cleaned.erase(t_start, (t_end + 8) - t_start);
+            t_start = cleaned.find("<think>", t_start);
         } else {
             cleaned.erase(t_start);
+            break;
         }
     }
 
@@ -307,6 +365,30 @@ jstring to_java_utf8(JNIEnv* e, const std::string& text) {
     return res;
 }
 
+bool ends_with_stop_tail(const std::string& raw, size_t* cut_pos) {
+    static const char* kStops[] = {
+        "<|im_end|>",
+        "<|eot_id|>",
+        "<end_of_turn>",
+        "<|end|>",
+        "</s>",
+        "<|endoftext|>",
+        "\nUser:",
+        "\nUtilizator:",
+        "\nAssistant:",
+        "\nuser\n",
+    };
+    const size_t window_start = (raw.size() > 64) ? (raw.size() - 64) : 0;
+    for (const char* stop : kStops) {
+        const size_t pos = raw.find(stop, window_start);
+        if (pos != std::string::npos) {
+            if (cut_pos) *cut_pos = pos;
+            return true;
+        }
+    }
+    return false;
+}
+
 jstring run_token_generation_loop(
     JNIEnv* e,
     jobject self,
@@ -314,17 +396,23 @@ jstring run_token_generation_loop(
     const llama_vocab* vocab,
     int start_pos,
     int safe_max_tokens,
-    bool record_kv_tokens
+    bool record_kv_tokens,
+    bool greedy,
+    SteadyClock::time_point request_start
 ) {
     auto sparams = llama_sampler_chain_default_params();
     sparams.no_perf = true;
     auto* sampler = llama_sampler_chain_init(sparams);
-    llama_sampler_chain_add(sampler, llama_sampler_init_top_k(40));
-    llama_sampler_chain_add(sampler, llama_sampler_init_top_p(0.90f, 1));
-    llama_sampler_chain_add(sampler, llama_sampler_init_min_p(0.05f, 1));
-    llama_sampler_chain_add(sampler, llama_sampler_init_penalties(64, 1.08f, 0.0f, 0.0f));
-    llama_sampler_chain_add(sampler, llama_sampler_init_temp(0.68f));
-    llama_sampler_chain_add(sampler, llama_sampler_init_dist(static_cast<uint32_t>(std::time(nullptr) ^ 0x5A17)));
+    if (greedy) {
+        llama_sampler_chain_add(sampler, llama_sampler_init_greedy());
+    } else {
+        llama_sampler_chain_add(sampler, llama_sampler_init_top_k(40));
+        llama_sampler_chain_add(sampler, llama_sampler_init_top_p(0.90f, 1));
+        llama_sampler_chain_add(sampler, llama_sampler_init_min_p(0.05f, 1));
+        llama_sampler_chain_add(sampler, llama_sampler_init_penalties(64, 1.08f, 0.0f, 0.0f));
+        llama_sampler_chain_add(sampler, llama_sampler_init_temp(0.65f));
+        llama_sampler_chain_add(sampler, llama_sampler_init_dist(static_cast<uint32_t>(std::time(nullptr) ^ 0x5A17)));
+    }
 
     auto self_cls = e->GetObjectClass(self);
     auto cancel_mid = e->GetMethodID(self_cls, "isCancelled", "()Z");
@@ -335,25 +423,39 @@ jstring run_token_generation_loop(
         return nullptr;
     }
 
+    const auto decode_start = SteadyClock::now();
+    bool recorded_ttft = false;
+    int64_t generated_count = 0;
+
     llama_batch single_batch = llama_batch_init(1, 0, 1);
     std::string raw_out;
-    raw_out.reserve(512);
+    raw_out.reserve(greedy ? 128 : 512);
     std::string last_published;
     int cur_pos = start_pos;
     bool ok = true;
+    bool was_cancelled = false;
 
     for (int step = 0; step < safe_max_tokens; step++) {
-        if (session->abort_flag.load(std::memory_order_relaxed) ||
+        if (session->is_aborted() ||
             e->CallBooleanMethod(self, cancel_mid) ||
             e->ExceptionCheck()) {
             session->abort_flag.store(true, std::memory_order_relaxed);
+            was_cancelled = true;
             break;
         }
         if (cur_pos >= session->n_ctx - 2) break;
 
         llama_token tok = llama_sampler_sample(sampler, session->ctx, -1);
         if (llama_vocab_is_eog(vocab, tok)) break;
-        llama_sampler_accept(sampler, tok);
+        if (!greedy) {
+            llama_sampler_accept(sampler, tok);
+        }
+
+        if (!recorded_ttft) {
+            recorded_ttft = true;
+            session->last_ttft_ms.store(ms_since(request_start, SteadyClock::now()), std::memory_order_relaxed);
+        }
+        generated_count++;
 
         char piece[512];
         int len = llama_token_to_piece(vocab, tok, piece, sizeof(piece), 0, true);
@@ -361,25 +463,27 @@ jstring run_token_generation_loop(
             raw_out.append(piece, len);
         }
 
-        bool hit_stop = false;
-        std::string visible = strip_think_and_stops(raw_out, &hit_stop);
-        if (hit_stop) {
-            raw_out = visible;
+        size_t cut_pos = 0;
+        if (ends_with_stop_tail(raw_out, &cut_pos)) {
+            raw_out.resize(cut_pos);
             break;
         }
 
         const bool has_punct = (len > 0) &&
             (std::memchr(piece, '.', len) || std::memchr(piece, '!', len) ||
-             std::memchr(piece, '?', len) || std::memchr(piece, ',', len) ||
-             std::memchr(piece, '\n', len));
-        if (!visible.empty() && visible != last_published && (step < 4 || has_punct || (step % 2 == 1))) {
-            auto partial = e->NewByteArray(static_cast<jsize>(visible.size()));
-            if (!partial) { ok = false; break; }
-            e->SetByteArrayRegion(partial, 0, static_cast<jsize>(visible.size()), reinterpret_cast<const jbyte*>(visible.data()));
-            e->CallVoidMethod(self, progress_mid, partial);
-            e->DeleteLocalRef(partial);
-            if (e->ExceptionCheck()) { ok = false; break; }
-            last_published = visible;
+             std::memchr(piece, '?', len) || std::memchr(piece, '\n', len));
+        if (!greedy && (step < 3 || has_punct || (step % 4 == 0))) {
+            bool ignored_stop = false;
+            std::string visible = strip_think_and_stops(raw_out, &ignored_stop);
+            if (!visible.empty() && visible != last_published) {
+                auto partial = e->NewByteArray(static_cast<jsize>(visible.size()));
+                if (!partial) { ok = false; break; }
+                e->SetByteArrayRegion(partial, 0, static_cast<jsize>(visible.size()), reinterpret_cast<const jbyte*>(visible.data()));
+                e->CallVoidMethod(self, progress_mid, partial);
+                e->DeleteLocalRef(partial);
+                if (e->ExceptionCheck()) { ok = false; break; }
+                last_published = std::move(visible);
+            }
         }
 
         single_batch.n_tokens = 1;
@@ -390,13 +494,28 @@ jstring run_token_generation_loop(
         single_batch.logits[0] = 1;
 
         if (llama_decode(session->ctx, single_batch) != 0) {
-            if (!session->abort_flag.load(std::memory_order_relaxed)) ok = false;
+            if (!session->is_aborted()) {
+                ok = false;
+            } else {
+                was_cancelled = true;
+            }
             break;
         }
         if (record_kv_tokens) {
             session->kv_tokens.push_back(tok);
         }
         cur_pos++;
+    }
+
+    const auto decode_end = SteadyClock::now();
+    session->last_decode_ms.store(ms_since(decode_start, decode_end), std::memory_order_relaxed);
+    session->last_generated_tokens.store(generated_count, std::memory_order_relaxed);
+    if (was_cancelled) {
+        session->last_cancelled.store(1, std::memory_order_relaxed);
+    }
+
+    if (!ok || was_cancelled) {
+        session->invalidate_kv();
     }
 
     llama_batch_free(single_batch);
@@ -495,11 +614,38 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_xilon_jarvis_NativeModel_hasProje
     return (session && session->clip != nullptr) ? JNI_TRUE : JNI_FALSE;
 }
 
-extern "C" JNIEXPORT void JNICALL Java_com_xilon_jarvis_NativeModel_abortModel(JNIEnv*, jobject, jlong h) {
+extern "C" JNIEXPORT void JNICALL Java_com_xilon_jarvis_NativeModel_abortModel(JNIEnv*, jobject, jlong h, jlong sessionId) {
     auto* session = reinterpret_cast<ModelSession*>(h);
     if (session) {
-        session->abort_flag.store(true, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> guard(session->session_lock);
+        if (sessionId > 0) {
+            session->aborted_session_id.store(static_cast<uint64_t>(sessionId), std::memory_order_relaxed);
+            if (session->active_session_id.load(std::memory_order_relaxed) == static_cast<uint64_t>(sessionId)) {
+                session->abort_flag.store(true, std::memory_order_relaxed);
+            }
+        } else {
+            session->abort_flag.store(true, std::memory_order_relaxed);
+        }
     }
+}
+
+extern "C" JNIEXPORT jlongArray JNICALL Java_com_xilon_jarvis_NativeModel_getLastMetricsNative(JNIEnv* e, jobject, jlong h) {
+    auto* session = reinterpret_cast<ModelSession*>(h);
+    jlong out[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    if (session) {
+        out[0] = session->last_tokenize_ms.load(std::memory_order_relaxed);
+        out[1] = session->last_prefill_ms.load(std::memory_order_relaxed);
+        out[2] = session->last_ttft_ms.load(std::memory_order_relaxed);
+        out[3] = session->last_decode_ms.load(std::memory_order_relaxed);
+        out[4] = session->last_prompt_tokens.load(std::memory_order_relaxed);
+        out[5] = session->last_generated_tokens.load(std::memory_order_relaxed);
+        out[6] = session->last_cache_hit_tokens.load(std::memory_order_relaxed);
+        out[7] = session->last_cancelled.load(std::memory_order_relaxed);
+    }
+    jlongArray arr = e->NewLongArray(8);
+    if (!arr) return nullptr;
+    e->SetLongArrayRegion(arr, 0, 8, out);
+    return arr;
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_xilon_jarvis_NativeModel_freeModel(JNIEnv*, jobject, jlong h) {
@@ -518,11 +664,12 @@ extern "C" JNIEXPORT void JNICALL Java_com_xilon_jarvis_NativeModel_warmUpModel(
     jbyteArray systemPromptBytes,
     jint decodeThreads,
     jint batchThreads,
-    jint context
+    jint context,
+    jlong sessionId
 ) {
     auto* session = reinterpret_cast<ModelSession*>(h);
     if (!session || !session->model) return;
-    session->abort_flag.store(false, std::memory_order_relaxed);
+    if (!session->begin_session(static_cast<uint64_t>(sessionId))) return;
 
     if (!ensure_context(session, context, decodeThreads, batchThreads)) return;
 
@@ -547,6 +694,8 @@ extern "C" JNIEXPORT void JNICALL Java_com_xilon_jarvis_NativeModel_warmUpModel(
     session->kv_tokens.clear();
     if (decode_slice(session, tokens.data(), static_cast<int>(tokens.size()), 0, false)) {
         session->kv_tokens = std::move(tokens);
+    } else {
+        session->invalidate_kv();
     }
 }
 
@@ -559,14 +708,20 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_xilon_jarvis_NativeModel_infer(
     jint decodeThreads,
     jint batchThreads,
     jint context,
-    jint maxTokens
+    jint maxTokens,
+    jboolean greedy,
+    jlong sessionId
 ) {
     auto* session = reinterpret_cast<ModelSession*>(h);
     if (!session || !session->model) {
         fail(e, "Model GGUF neîncărcat");
         return nullptr;
     }
-    session->abort_flag.store(false, std::memory_order_relaxed);
+    session->reset_metrics();
+    if (!session->begin_session(sessionId > 0 ? static_cast<uint64_t>(sessionId) : 0ULL)) {
+        return to_java_utf8(e, "");
+    }
+    const auto request_start = SteadyClock::now();
 
     const auto* vocab = llama_model_get_vocab(session->model);
     const int count = e->GetArrayLength(messagesArr);
@@ -596,8 +751,9 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_xilon_jarvis_NativeModel_infer(
         return nullptr;
     }
 
-    const int safe_max_tokens = std::clamp<int>(maxTokens, 24, std::max(32, session->n_ctx / 2));
-    const int prompt_budget = session->n_ctx - safe_max_tokens - 8;
+    const auto tok_start = SteadyClock::now();
+    const int safe_max_tokens = std::clamp<int>(maxTokens, 24, std::max(32, std::min(session->n_ctx, std::clamp<int>(context, 512, 4096)) / 2));
+    const int prompt_budget = std::min(session->n_ctx, std::clamp<int>(context, 512, 4096)) - safe_max_tokens - 8;
     std::vector<llama_token> tokens;
     while (true) {
         std::string formatted = format_conversation(session->model, roles, bodies, true);
@@ -608,12 +764,21 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_xilon_jarvis_NativeModel_infer(
             roles.erase(roles.begin() + static_cast<long>(drop_idx));
             bodies.erase(bodies.begin() + static_cast<long>(drop_idx));
         } else {
-            if (static_cast<int>(tokens.size()) > prompt_budget && prompt_budget > 8) {
-                tokens.resize(prompt_budget);
+            // Preserve the instruction header (head) AND the latest user message + assistant prefix (tail)
+            if (static_cast<int>(tokens.size()) > prompt_budget && prompt_budget > 16) {
+                const size_t head_keep = std::min<size_t>(tokens.size() / 4, static_cast<size_t>(prompt_budget / 3));
+                const size_t tail_keep = static_cast<size_t>(prompt_budget) - head_keep;
+                std::vector<llama_token> compacted;
+                compacted.reserve(prompt_budget);
+                compacted.insert(compacted.end(), tokens.begin(), tokens.begin() + static_cast<long>(head_keep));
+                compacted.insert(compacted.end(), tokens.end() - static_cast<long>(tail_keep), tokens.end());
+                tokens.swap(compacted);
             }
             break;
         }
     }
+    session->last_tokenize_ms.store(ms_since(tok_start, SteadyClock::now()), std::memory_order_relaxed);
+    session->last_prompt_tokens.store(static_cast<int64_t>(tokens.size()), std::memory_order_relaxed);
 
     if (tokens.empty()) {
         fail(e, "Tokenizare prompt eșuată");
@@ -638,7 +803,9 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_xilon_jarvis_NativeModel_infer(
         }
         session->kv_tokens.resize(common);
     }
+    session->last_cache_hit_tokens.store(static_cast<int64_t>(common), std::memory_order_relaxed);
 
+    const auto prefill_start = SteadyClock::now();
     const int new_count = static_cast<int>(tokens.size() - common);
     bool prefill_ok = decode_slice(
         session,
@@ -647,13 +814,17 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_xilon_jarvis_NativeModel_infer(
         static_cast<int>(common),
         true
     );
-    if (!prefill_ok && !session->abort_flag.load(std::memory_order_relaxed)) {
-        llama_kv_self_clear(session->ctx);
-        session->kv_tokens.clear();
+    if (!prefill_ok && !session->is_aborted()) {
+        session->invalidate_kv();
+        session->last_cache_hit_tokens.store(0, std::memory_order_relaxed);
         prefill_ok = decode_slice(session, tokens.data(), static_cast<int>(tokens.size()), 0, true);
     }
+    session->last_prefill_ms.store(ms_since(prefill_start, SteadyClock::now()), std::memory_order_relaxed);
+
     if (!prefill_ok) {
-        if (session->abort_flag.load(std::memory_order_relaxed)) {
+        session->invalidate_kv();
+        if (session->is_aborted()) {
+            session->last_cancelled.store(1, std::memory_order_relaxed);
             return to_java_utf8(e, "");
         }
         fail(e, "Prefill GGUF eșuat");
@@ -668,7 +839,9 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_xilon_jarvis_NativeModel_infer(
         vocab,
         static_cast<int>(session->kv_tokens.size()),
         safe_max_tokens,
-        true
+        greedy == JNI_FALSE,
+        greedy == JNI_TRUE,
+        request_start
     );
 }
 
@@ -682,7 +855,8 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_xilon_jarvis_NativeModel_inferVisi
     jint decodeThreads,
     jint batchThreads,
     jint context,
-    jint maxTokens
+    jint maxTokens,
+    jlong sessionId
 ) {
     auto* session = reinterpret_cast<ModelSession*>(h);
     if (!session || !session->model) {
@@ -693,7 +867,11 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_xilon_jarvis_NativeModel_inferVisi
         fail(e, "Proiectorul Vision (mmproj) nu este încărcat. Instalează SmolVLM sau importă mmproj.");
         return nullptr;
     }
-    session->abort_flag.store(false, std::memory_order_relaxed);
+    session->reset_metrics();
+    if (!session->begin_session(sessionId > 0 ? static_cast<uint64_t>(sessionId) : 0ULL)) {
+        return to_java_utf8(e, "");
+    }
+    const auto request_start = SteadyClock::now();
 
     // Vision tokens require ample context window (minimum 2048)
     const int vlm_ctx = std::max<int>(context, 2048);
@@ -730,6 +908,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_xilon_jarvis_NativeModel_inferVisi
     }
 
     // Encode image through native CLIP/SigLIP vision tower
+    const auto tok_start = SteadyClock::now();
     const int vision_threads = std::clamp<int>(batchThreads, 2, 6);
     llava_image_embed* embed = llava_image_embed_make_with_bytes(
         session->clip,
@@ -760,9 +939,11 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_xilon_jarvis_NativeModel_inferVisi
 
     auto prefix_tokens = prefix.empty() ? std::vector<llama_token>{} : tokenize_text(vocab, prefix, true);
     auto suffix_tokens = tokenize_text(vocab, suffix, prefix_tokens.empty());
+    session->last_tokenize_ms.store(ms_since(tok_start, SteadyClock::now()), std::memory_order_relaxed);
 
     const int safe_max_tokens = std::clamp<int>(maxTokens, 32, std::max(64, session->n_ctx / 3));
     const int needed = static_cast<int>(prefix_tokens.size()) + embed->n_image_pos + static_cast<int>(suffix_tokens.size()) + 16;
+    session->last_prompt_tokens.store(static_cast<int64_t>(needed - 16), std::memory_order_relaxed);
     if (needed >= session->n_ctx) {
         llava_image_embed_free(embed);
         fail(e, "Imaginea depășește fereastra de context disponibilă.");
@@ -770,40 +951,47 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_xilon_jarvis_NativeModel_inferVisi
     }
 
     // Fresh KV cache for multimodal pass
-    llama_kv_self_clear(session->ctx);
-    session->kv_tokens.clear();
+    session->invalidate_kv();
 
+    const auto prefill_start = SteadyClock::now();
     int n_past = 0;
     bool ok = true;
     if (!prefix_tokens.empty()) {
         ok = decode_slice(session, prefix_tokens.data(), static_cast<int>(prefix_tokens.size()), n_past, false);
         n_past += static_cast<int>(prefix_tokens.size());
     }
-    if (ok) {
+    if (ok && !session->is_aborted()) {
         ok = llava_eval_image_embed(session->ctx, embed, session->n_batch, &n_past);
     }
     llava_image_embed_free(embed);
 
-    if (ok && !suffix_tokens.empty()) {
+    if (ok && !suffix_tokens.empty() && !session->is_aborted()) {
         ok = decode_slice(session, suffix_tokens.data(), static_cast<int>(suffix_tokens.size()), n_past, true);
         n_past += static_cast<int>(suffix_tokens.size());
     }
+    session->last_prefill_ms.store(ms_since(prefill_start, SteadyClock::now()), std::memory_order_relaxed);
 
-    if (!ok) {
-        if (session->abort_flag.load(std::memory_order_relaxed)) {
+    if (!ok || session->is_aborted()) {
+        session->invalidate_kv();
+        if (session->is_aborted()) {
+            session->last_cancelled.store(1, std::memory_order_relaxed);
             return to_java_utf8(e, "");
         }
         fail(e, "Evaluarea imaginii în modelul VLM a eșuat.");
         return nullptr;
     }
 
-    return run_token_generation_loop(
+    auto result = run_token_generation_loop(
         e,
         self,
         session,
         vocab,
         n_past,
         safe_max_tokens,
-        false
+        false,
+        false,
+        request_start
     );
+    session->invalidate_kv();
+    return result;
 }

@@ -84,13 +84,15 @@ object MemoryConsolidator {
             val userPrompt = "Istoric recent:\n$corpus"
 
             val llmRaw = runCatching {
-                nativeModel.resetCancellation()
                 nativeModel.generate(
                     prompt = userPrompt,
                     threads = 4,
                     context = 1536,
-                    maxTokens = 160,
+                    maxTokens = 140,
                     history = listOf("system" to systemMsg),
+                    batchThreads = 6,
+                    greedy = true,
+                    priority = InferencePriority.BACKGROUND,
                 )
             }.getOrNull().orEmpty()
             if (llmRaw.isNotBlank() && !llmRaw.contains("NICIUNUL", ignoreCase = true)) {

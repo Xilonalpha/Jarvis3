@@ -60,14 +60,19 @@ class GraphifyAnalyzer(context: Context) {
 
     fun decayStalePatterns(nowMs: Long = System.currentTimeMillis()) {
         synchronized(this) {
-            val cutoff = nowMs - SEVEN_DAYS_MS
-            val updated = loadPatterns().map { p ->
-                if (p.lastSeenMs < cutoff) {
-                    p.copy(confidence = (p.confidence * 0.8f).coerceAtLeast(0.1f))
-                } else {
-                    p
-                }
+            val previousDecay = prefs.getLong("last_decay_ms", nowMs)
+            if (!prefs.contains("last_decay_ms")) {
+                prefs.edit().putLong("last_decay_ms", nowMs).apply()
+                return
             }
+            if (nowMs <= previousDecay || nowMs - previousDecay < 24 * 60 * 60 * 1000L) return
+            val updated = loadPatterns().map { p ->
+                val from = maxOf(previousDecay, p.lastSeenMs + SEVEN_DAYS_MS)
+                val elapsed = (nowMs - from).coerceAtLeast(0L)
+                val factor = Math.pow(0.8, elapsed.toDouble() / SEVEN_DAYS_MS.toDouble()).toFloat()
+                p.copy(confidence = (p.confidence * factor).coerceIn(0.1f, 1f))
+            }
+            prefs.edit().putLong("last_decay_ms", nowMs).apply()
             savePatterns(updated)
         }
     }
@@ -79,7 +84,7 @@ class GraphifyAnalyzer(context: Context) {
         val hourBit = 1 shl cal.get(Calendar.HOUR_OF_DAY)
         val bestForNow = patterns.firstOrNull { (it.timeOfDayMask and hourBit) != 0 && it.confidence >= 0.45f }
             ?: patterns.firstOrNull { it.confidence >= 0.55f }
-        val prediction = bestForNow?.let { "Tipar sugerat acum: ${it.sequence} (${(it.confidence * 100).toInt()}%)" }
+        val prediction = bestForNow?.let { "Tipar sugerat acum: ${it.sequence} (scor euristic ${(it.confidence * 100).toInt()}/100)" }
         GraphifySnapshot(
             patterns = patterns.take(8),
             contacts = contacts.take(8),
@@ -104,43 +109,43 @@ class GraphifyAnalyzer(context: Context) {
     }
 
     private fun detectTripletPatterns(nowMs: Long) {
+        if (recentCommands.size < 3) return
         val cal = Calendar.getInstance().apply { timeInMillis = nowMs }
         val hourMask = 1 shl cal.get(Calendar.HOUR_OF_DAY)
         val dayMask = 1 shl cal.get(Calendar.DAY_OF_WEEK)
 
-        val seqCounts = linkedMapOf<String, Int>()
-        for (i in 0..recentCommands.size - 3) {
+        val endIdx = recentCommands.size - 3
+        val latestSeq = "${recentCommands[endIdx].first} → ${recentCommands[endIdx + 1].first} → ${recentCommands[endIdx + 2].first}"
+        var windowCount = 0
+        for (i in 0..endIdx) {
             val seq = "${recentCommands[i].first} → ${recentCommands[i + 1].first} → ${recentCommands[i + 2].first}"
-            seqCounts[seq] = (seqCounts[seq] ?: 0) + 1
+            if (seq == latestSeq) windowCount++
         }
+        if (windowCount < 2) return
+
         val patterns = loadPatterns().associateBy { it.hash }.toMutableMap()
-        var changed = false
-        for ((seq, count) in seqCounts) {
-            if (count < 2) continue
-            val hash = sha256Short(seq)
-            val existing = patterns[hash]
-            if (existing != null) {
-                patterns[hash] = existing.copy(
-                    occurrences = maxOf(existing.occurrences, count),
-                    confidence = (existing.confidence + 0.15f).coerceAtMost(1.0f),
-                    lastSeenMs = nowMs,
-                    timeOfDayMask = existing.timeOfDayMask or hourMask,
-                    dayOfWeekMask = existing.dayOfWeekMask or dayMask,
-                )
-            } else {
-                patterns[hash] = HabitPattern(
-                    hash = hash,
-                    sequence = seq,
-                    occurrences = count,
-                    confidence = 0.50f,
-                    lastSeenMs = nowMs,
-                    timeOfDayMask = hourMask,
-                    dayOfWeekMask = dayMask,
-                )
-            }
-            changed = true
+        val hash = sha256Short(latestSeq)
+        val existing = patterns[hash]
+        if (existing != null) {
+            patterns[hash] = existing.copy(
+                occurrences = existing.occurrences + 1,
+                confidence = (existing.confidence + 0.12f).coerceAtMost(1.0f),
+                lastSeenMs = nowMs,
+                timeOfDayMask = existing.timeOfDayMask or hourMask,
+                dayOfWeekMask = existing.dayOfWeekMask or dayMask,
+            )
+        } else {
+            patterns[hash] = HabitPattern(
+                hash = hash,
+                sequence = latestSeq,
+                occurrences = windowCount,
+                confidence = 0.50f,
+                lastSeenMs = nowMs,
+                timeOfDayMask = hourMask,
+                dayOfWeekMask = dayMask,
+            )
         }
-        if (changed) savePatterns(patterns.values.sortedByDescending { it.confidence }.take(24))
+        savePatterns(patterns.values.sortedByDescending { it.confidence }.take(24))
     }
 
     private fun extractContactFrom(command: String, nowMs: Long) {

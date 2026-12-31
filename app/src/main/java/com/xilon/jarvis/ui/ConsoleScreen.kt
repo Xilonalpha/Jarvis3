@@ -113,9 +113,18 @@ fun ConsoleScreen(
     modifier: Modifier = Modifier,
 ) {
     val listState = rememberLazyListState()
-    LaunchedEffect(state.messages.size, state.messages.lastOrNull()?.text?.length) {
+    val lastMsgStreaming = state.messages.lastOrNull()?.isStreaming == true
+    LaunchedEffect(state.messages.size) {
         if (state.messages.isNotEmpty()) {
             listState.animateScrollToItem(state.messages.lastIndex)
+        }
+    }
+    LaunchedEffect(lastMsgStreaming, state.messages.lastOrNull()?.text?.length) {
+        if (lastMsgStreaming && state.messages.isNotEmpty()) {
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            if (lastVisible >= state.messages.lastIndex - 2) {
+                listState.scrollToItem(state.messages.lastIndex)
+            }
         }
     }
 

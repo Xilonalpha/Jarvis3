@@ -114,8 +114,15 @@ object ShareToBrainIngestor {
                 ingestImage(context, uri, resolvedName, vectorStore, nativeModel, visionProjectorLoaded)
 
             else -> {
-                val raw = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use {
-                    it.readText().take(250_000)
+                val raw = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { reader ->
+                    val buf = CharArray(4096)
+                    val sb = StringBuilder()
+                    while (sb.length < 250_000) {
+                        val n = reader.read(buf, 0, minOf(buf.size, 250_000 - sb.length))
+                        if (n <= 0) break
+                        sb.append(buf, 0, n)
+                    }
+                    sb.toString()
                 }.orEmpty().trim()
                 require(raw.isNotBlank()) { "Fișierul «$resolvedName» nu conține text lizibil." }
                 ingestPlainText(resolvedName, raw, vectorStore)
@@ -128,7 +135,7 @@ object ShareToBrainIngestor {
         text: String,
         vectorStore: LocalVectorStore,
     ): BrainIngestResult {
-        val docId = "shared:${System.currentTimeMillis()}"
+        val docId = "shared:${java.util.UUID.randomUUID()}"
         val chunks = vectorStore.upsertDocument(docId, title, LocalVectorStore.CATEGORY_SHARED, text)
         return BrainIngestResult(
             title = title,
@@ -149,9 +156,11 @@ object ShareToBrainIngestor {
             ?: error("Nu am putut deschide fișierul PDF «$title».")
         val extracted = StringBuilder()
         var pagesProcessed = 0
+        var totalPages = 0
         pfd.use { descriptor ->
             PdfRenderer(descriptor).use { renderer ->
-                val pageCount = renderer.pageCount.coerceAtMost(MAX_PDF_PAGES)
+                totalPages = renderer.pageCount
+                val pageCount = totalPages.coerceAtMost(MAX_PDF_PAGES)
                 for (i in 0 until pageCount) {
                     renderer.openPage(i).use { page ->
                         val scale = (1400f / maxOf(page.width, 1)).coerceIn(1.2f, 2.2f)
@@ -177,14 +186,14 @@ object ShareToBrainIngestor {
 
         val fullText = extracted.toString().trim()
         require(fullText.isNotBlank()) { "Nu am detectat text în PDF-ul «$title» ($pagesProcessed pagini scanate)." }
-        val docId = "pdf:${LocalVectorEngine.normalize(title).replace(Regex("[^a-z0-9]+"), "_").take(64)}_${System.currentTimeMillis() % 10000}"
+        val docId = "pdf:${java.util.UUID.randomUUID()}"
         val chunks = vectorStore.upsertDocument(docId, title, LocalVectorStore.CATEGORY_PDF, fullText)
         return BrainIngestResult(
             title = title,
             category = LocalVectorStore.CATEGORY_PDF,
             chunkCount = chunks,
             preview = fullText.take(240),
-            summaryMessage = "PDF indexat 100% offline: «$title» ($pagesProcessed pagini → $chunks fragmente în memoria RAG). Acum mă poți întreba orice din el!",
+            summaryMessage = "PDF indexat 100% offline: «$title» ($pagesProcessed din $totalPages pagini, maximum $MAX_PDF_PAGES → $chunks fragmente în memoria RAG). Acum mă poți întreba orice din el!",
         )
     }
 
@@ -196,9 +205,21 @@ object ShareToBrainIngestor {
         nativeModel: NativeModel?,
         visionProjectorLoaded: Boolean,
     ): BrainIngestResult {
-        val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            ?: error("Nu am putut citi imaginea «$title».")
-        val bitmap = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+        val rawBytes = context.contentResolver.openInputStream(uri)?.use { stream ->
+            val maxImgBytes = 16 * 1024 * 1024
+            val baos = ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val n = stream.read(buf)
+                if (n <= 0) break
+                total += n
+                require(total <= maxImgBytes) { "Imaginea «$title» depășește limita de 16 MB." }
+                baos.write(buf, 0, n)
+            }
+            baos.toByteArray()
+        } ?: error("Nu am putut citi imaginea «$title».")
+        val bitmap = decodeBoundedBitmap(rawBytes, 2048)
             ?: error("Imagine invalidă: «$title».")
 
         val ocrText = try {
@@ -232,7 +253,7 @@ object ShareToBrainIngestor {
         }.trim()
 
         require(combined.isNotBlank()) { "Nu am găsit text OCR în imaginea «$title». Instalează SmolVLM din fila Modele pentru descriere vizuală AI." }
-        val docId = "img:${System.currentTimeMillis()}"
+        val docId = "img:${java.util.UUID.randomUUID()}"
         val chunks = vectorStore.upsertDocument(docId, title, LocalVectorStore.CATEGORY_IMAGE, combined)
         return BrainIngestResult(
             title = title,
@@ -259,7 +280,7 @@ object ShareToBrainIngestor {
         require(transcript.isNotBlank()) { "Nu am detectat vorbire clară în fișierul audio «$title»." }
 
         val durationSec = pcm16k.size / TARGET_SAMPLE_RATE
-        val docId = "audio:${System.currentTimeMillis()}"
+        val docId = "audio:${java.util.UUID.randomUUID()}"
         val chunks = vectorStore.upsertDocument(
             docId = docId,
             title = "Audio: $title",
@@ -289,8 +310,18 @@ object ShareToBrainIngestor {
             }
     }
 
+    private fun decodeBoundedBitmap(rawBytes: ByteArray, maxSide: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight).toLong() > maxSide.toLong() * sample) sample *= 2
+        val options = BitmapFactory.Options().apply { inSampleSize = sample }
+        return BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, options)
+    }
+
     private fun scaleToJpegBytes(rawBytes: ByteArray): ByteArray? = runCatching {
-        val orig = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return@runCatching null
+        val orig = decodeBoundedBitmap(rawBytes, 768) ?: return@runCatching null
         val maxSide = 768
         val ratio = minOf(maxSide.toFloat() / orig.width, maxSide.toFloat() / orig.height, 1f)
         val target = if (ratio < 1f) {
@@ -330,19 +361,26 @@ object ShareToBrainIngestor {
 
             val mime = audioFormat.getString(MediaFormat.KEY_MIME) ?: return FloatArray(0)
             var srcSampleRate = audioFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-            var srcChannels = audioFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+            var srcChannels = audioFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            require(srcSampleRate in 8_000..192_000 && srcChannels in 1..8) { "Format audio nesuportat." }
 
             codec = MediaCodec.createDecoderByType(mime)
             codec.configure(audioFormat, null, null, 0)
             codec.start()
 
             val maxRawSamples = srcSampleRate * MAX_AUDIO_SECONDS
-            val monoSamples = ArrayList<Float>(minOf(maxRawSamples, 256_000))
+            var monoBuf = FloatArray(minOf(maxRawSamples, 65_536))
+            var monoSize = 0
+            val decodeStartMs = System.nanoTime() / 1_000_000L
+            val maxDecodeMs = 20_000L
             val info = MediaCodec.BufferInfo()
             var sawInputEos = false
             var sawOutputEos = false
 
-            while (!sawOutputEos && monoSamples.size < maxRawSamples) {
+            while (!sawOutputEos && monoSize < maxRawSamples) {
+                if ((System.nanoTime() / 1_000_000L) - decodeStartMs > maxDecodeMs) {
+                    error("Decodare audio expirată; importul nu a fost finalizat.")
+                }
                 if (!sawInputEos) {
                     val inIdx = codec.dequeueInputBuffer(10_000L)
                     if (inIdx >= 0) {
@@ -366,7 +404,11 @@ object ShareToBrainIngestor {
                             srcSampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
                         }
                         if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                            srcChannels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+                            srcChannels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                        }
+                        require(srcSampleRate in 8_000..192_000 && srcChannels in 1..8) { "Format PCM nesuportat." }
+                        if (outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                            require(outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING) == android.media.AudioFormat.ENCODING_PCM_16BIT) { "Decoderul nu a furnizat PCM 16-bit." }
                         }
                     }
                     outIdx >= 0 -> {
@@ -376,13 +418,20 @@ object ShareToBrainIngestor {
                             outBuf.limit(info.offset + info.size)
                             val shortBuf = outBuf.slice().order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
                             val frameCount = shortBuf.remaining() / srcChannels
+                            if (monoSize + frameCount > monoBuf.size) {
+                                val targetCap = minOf(maxRawSamples, maxOf(monoBuf.size * 2, monoSize + frameCount))
+                                monoBuf = monoBuf.copyOf(targetCap)
+                            }
                             for (f in 0 until frameCount) {
                                 var sum = 0f
                                 for (c in 0 until srcChannels) {
                                     sum += shortBuf.get() / 32768f
                                 }
-                                monoSamples += (sum / srcChannels)
-                                if (monoSamples.size >= maxRawSamples) break
+                                if (monoSize < monoBuf.size) {
+                                    monoBuf[monoSize++] = sum / srcChannels
+                                } else {
+                                    break
+                                }
                             }
                         }
                         codec.releaseOutputBuffer(outIdx, false)
@@ -393,19 +442,19 @@ object ShareToBrainIngestor {
                 }
             }
 
-            if (monoSamples.isEmpty()) return FloatArray(0)
-            if (srcSampleRate == TARGET_SAMPLE_RATE) return monoSamples.toFloatArray()
+            if (monoSize == 0) return FloatArray(0)
+            if (srcSampleRate == TARGET_SAMPLE_RATE) return monoBuf.copyOf(monoSize)
 
-            // Linear interpolation resample to 16 kHz
+            // Linear interpolation resample to 16 kHz directly from primitive FloatArray
             val ratio = srcSampleRate.toDouble() / TARGET_SAMPLE_RATE.toDouble()
-            val outLen = ((monoSamples.size / ratio).toInt()).coerceAtMost(TARGET_SAMPLE_RATE * MAX_AUDIO_SECONDS)
+            val outLen = ((monoSize / ratio).toInt()).coerceAtMost(TARGET_SAMPLE_RATE * MAX_AUDIO_SECONDS)
             val resampled = FloatArray(outLen)
             for (i in 0 until outLen) {
                 val srcPos = i * ratio
-                val i0 = srcPos.toInt().coerceIn(0, monoSamples.size - 1)
-                val i1 = (i0 + 1).coerceIn(0, monoSamples.size - 1)
+                val i0 = srcPos.toInt().coerceIn(0, monoSize - 1)
+                val i1 = (i0 + 1).coerceIn(0, monoSize - 1)
                 val frac = (srcPos - i0).toFloat()
-                resampled[i] = monoSamples[i0] * (1f - frac) + monoSamples[i1] * frac
+                resampled[i] = monoBuf[i0] * (1f - frac) + monoBuf[i1] * frac
             }
             return resampled
         } finally {

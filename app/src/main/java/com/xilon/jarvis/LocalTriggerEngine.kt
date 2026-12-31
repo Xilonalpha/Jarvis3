@@ -40,7 +40,7 @@ data class TriggerFireEvent(
 
 class LocalTriggerEngine(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("jarvis_triggers", Context.MODE_PRIVATE)
-    private val lastFiredAt = HashMap<String, Long>()
+    private var lastChargingState: Boolean? = null
     private val fireLog = ArrayDeque<TriggerFireEvent>(20)
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
 
@@ -71,13 +71,24 @@ class LocalTriggerEngine(context: Context) {
 
     fun addRule(name: String, type: TriggerType, conditionValue: String, command: String): List<LocalTriggerRule> {
         val cleanName = name.trim().ifBlank { type.labelRo }
-        val cleanCmd = command.trim().ifBlank { "briefing" }
-        val cleanCond = conditionValue.trim().ifBlank {
-            when (type) {
-                TriggerType.BATTERY_LOW -> "20"
-                TriggerType.TIME_DAILY -> "08:00"
-                TriggerType.CHARGING -> "true"
+        val cleanCmd = command.trim()
+        require(cleanCmd.isNotEmpty()) { "Comanda automatizării lipsește." }
+        val cleanCond = when (type) {
+            TriggerType.BATTERY_LOW -> {
+                val pct = conditionValue.trim().removeSuffix("%").trim().toIntOrNull()
+                require(pct != null && pct in 0..100) { "Pragul bateriei trebuie să fie 0–100." }
+                pct.toString()
             }
+            TriggerType.TIME_DAILY -> {
+                val trimmed = conditionValue.trim()
+                val match = Regex("^([01]?\\d|2[0-3]):([0-5]\\d)$").matchEntire(trimmed)
+                if (match != null) {
+                    String.format(Locale.US, "%02d:%02d", match.groupValues[1].toInt(), match.groupValues[2].toInt())
+                } else {
+                    throw IllegalArgumentException("Ora trebuie să fie HH:MM.")
+                }
+            }
+            TriggerType.CHARGING -> "true"
         }
         val next = allRules() + LocalTriggerRule(
             name = cleanName,
@@ -107,6 +118,7 @@ class LocalTriggerEngine(context: Context) {
      * Evaluates enabled triggers against live local telemetry (battery %, charging state, local clock)
      * and returns commands ready to execute right now (respecting per-rule cooldowns).
      */
+    @Synchronized
     fun evaluateNow(
         batteryPercent: Int?,
         isCharging: Boolean,
@@ -114,39 +126,55 @@ class LocalTriggerEngine(context: Context) {
     ): List<Pair<LocalTriggerRule, String>> {
         val cal = Calendar.getInstance().apply { timeInMillis = nowMs }
         val currentHHmm = String.format(Locale.US, "%02d:%02d", cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE))
+        val currentDayKey = String.format(
+            Locale.US,
+            "%04d-%02d-%02d",
+            cal.get(Calendar.YEAR),
+            cal.get(Calendar.MONTH) + 1,
+            cal.get(Calendar.DAY_OF_MONTH),
+        )
+        val chargingEdge = lastChargingState == false && isCharging
+        lastChargingState = isCharging
         val triggered = mutableListOf<Pair<LocalTriggerRule, String>>()
 
         for (rule in allRules()) {
             if (!rule.enabled) continue
             val matched = when (rule.type) {
                 TriggerType.BATTERY_LOW -> {
-                    val threshold = rule.conditionValue.filter { it.isDigit() }.toIntOrNull() ?: 20
-                    batteryPercent != null && batteryPercent <= threshold && !isCharging
+                    val threshold = rule.conditionValue.toIntOrNull()
+                    threshold != null && threshold in 0..100 && batteryPercent != null && batteryPercent in 0..threshold && !isCharging
                 }
                 TriggerType.TIME_DAILY -> {
-                    rule.conditionValue.trim() == currentHHmm
+                    rule.conditionValue.trim() == currentHHmm && prefs.getString("day:${rule.id}", null) != currentDayKey
                 }
-                TriggerType.CHARGING -> isCharging
+                TriggerType.CHARGING -> chargingEdge
             }
             if (!matched) continue
 
-            val last = lastFiredAt[rule.id] ?: 0L
+            val last = prefs.getLong("fired:${rule.id}", 0L)
             val cooldownMs = rule.cooldownSec * 1000L
-            if (nowMs - last < cooldownMs) continue
+            if (rule.type != TriggerType.TIME_DAILY && nowMs - last < cooldownMs) continue
 
             // Safety gate: automated triggers may only execute LOW-risk commands (spec from vendor RoutineManager)
             val risk = LocalRiskGuard.classify(rule.command)
             if (risk != ActionRisk.LOW) {
                 recordLog(rule.name, rule.command, fired = false, detail = "Blocat automat (risc ${risk.labelRo})")
-                lastFiredAt[rule.id] = nowMs
+                saveFire(rule, nowMs, currentDayKey)
                 continue
             }
 
-            lastFiredAt[rule.id] = nowMs
+            if (!saveFire(rule, nowMs, currentDayKey)) continue
             recordLog(rule.name, rule.command, fired = true, detail = "Declanșat (${rule.type.labelRo})")
             triggered += rule to rule.command
         }
         return triggered
+    }
+
+    // A missed daily minute does not run later unexpectedly. Persist the firing before effects.
+    private fun saveFire(rule: LocalTriggerRule, time: Long, day: String): Boolean {
+        val writer = prefs.edit().putLong("fired:${rule.id}", time)
+        if (rule.type == TriggerType.TIME_DAILY) writer.putString("day:${rule.id}", day)
+        return writer.commit()
     }
 
     fun recordManualFire(rule: LocalTriggerRule) {
