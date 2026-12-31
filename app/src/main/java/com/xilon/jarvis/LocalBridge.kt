@@ -152,6 +152,7 @@ class LocalBridge(context: Context) {
     private fun httpRequest(url: String, method: String, token: String, jsonBody: String?): Pair<Int, String> {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = method
+            instanceFollowRedirects = false
             connectTimeout = 5000
             readTimeout = 8000
             setRequestProperty("Accept", "application/json")
@@ -169,19 +170,39 @@ class LocalBridge(context: Context) {
             }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.use { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText() }.orEmpty()
+            val text = stream?.use { readBoundedUtf8(it, MAX_RESPONSE_BYTES) }.orEmpty()
             code to text
         } finally {
             conn.disconnect()
         }
     }
 
+    private fun readBoundedUtf8(stream: java.io.InputStream, maxBytes: Int): String {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(4096)
+        var total = 0
+        val deadline = System.nanoTime() + 15_000_000_000L
+        while (total < maxBytes) {
+            require(System.nanoTime() < deadline) { "Termenul răspunsului LAN a expirat." }
+            val toRead = minOf(buf.size, maxBytes - total)
+            val n = stream.read(buf, 0, toRead)
+            if (n <= 0) break
+            out.write(buf, 0, n)
+            total += n
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
     companion object {
+        private const val MAX_RESPONSE_BYTES = 128 * 1024
         private val ENTITY_REGEX = Regex("^[a-z0-9_]+\\.[a-z0-9_]+$")
 
         fun validateEndpointUrl(rawUrl: String) {
             val uri = runCatching { URI(rawUrl.trim()) }.getOrNull()
                 ?: throw IllegalArgumentException("URL invalid.")
+            require(uri.userInfo.isNullOrBlank()) {
+                "URL-ul nu trebuie să conțină credențiale inline (user:parola@)."
+            }
             val scheme = uri.scheme?.lowercase(Locale.ROOT)
             val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
             require(host.isNotBlank()) { "URL-ul trebuie să conțină un host valid." }
@@ -195,14 +216,21 @@ class LocalBridge(context: Context) {
         }
 
         private fun isPrivateLanHost(host: String): Boolean {
-            if (host == "localhost" || host == "127.0.0.1" || host.endsWith(".local")) return true
-            if (host.startsWith("192.168.") || host.startsWith("10.")) return true
+            if (host == "localhost" || host == "127.0.0.1") return true
+            if (host.endsWith(".local") && host.count { it == '.' } == 1 && host.length > 6) return true
             val parts = host.split('.')
-            if (parts.size == 4 && parts[0] == "172") {
-                val second = parts[1].toIntOrNull()
-                if (second != null && second in 16..31) return true
+            if (parts.size != 4) return false
+            val octets = parts.map { p ->
+                val v = p.toIntOrNull() ?: return false
+                if (v !in 0..255) return false
+                v
             }
-            return false
+            return when {
+                octets[0] == 10 -> true
+                octets[0] == 192 && octets[1] == 168 -> true
+                octets[0] == 172 && octets[1] in 16..31 -> true
+                else -> false
+            }
         }
     }
 }

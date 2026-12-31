@@ -328,7 +328,9 @@ object InAppModelDownloader {
     ) {
         destination.parentFile?.mkdirs()
         val partFile = File(destination.parentFile, "${destination.name}.part")
-        var existingBytes = if (partFile.isFile) partFile.length() else 0L
+        // Safe restart until persisted strong ETag and Content-Range validation are implemented.
+        if (partFile.exists()) check(partFile.delete()) { "Fișier temporar blocat." }
+        var existingBytes = 0L
 
         onProgress(ActiveModelDownload(entry.id, entry.name, 0, existingBytes / 1048576f, 0f, 0f, stageLabel))
 
@@ -351,7 +353,10 @@ object InAppModelDownloader {
                 existingBytes = 0L
             }
 
+            require(!isPartial) { "Răspuns HTTP parțial neașteptat." }
             val contentLen = conn.contentLengthLong
+            val maxBytes = 12L * 1024 * 1024 * 1024
+            require(contentLen <= maxBytes) { "Fișierul depășește limita de 12 GiB." }
             val totalBytes = if (contentLen > 0L) existingBytes + contentLen else -1L
             val freePath = destination.parentFile?.path ?: destination.path
             val freeBytes = StatFs(freePath).availableBytes
@@ -375,6 +380,8 @@ object InAppModelDownloader {
                         }
                         val n = input.read(buffer)
                         if (n < 0) break
+                        require(downloaded + n <= maxBytes) { "Fișier prea mare." }
+                        require(SystemClock.elapsedRealtime() - startedAt <= 3_600_000L) { "Termen de descărcare depășit." }
                         raf.write(buffer, 0, n)
                         downloaded += n
                         sessionBytes += n
@@ -403,8 +410,10 @@ object InAppModelDownloader {
             }
 
             require(partFile.length() > 0L) { "Fișierul descărcat este gol." }
-            if (destination.exists()) destination.delete()
-            check(partFile.renameTo(destination)) { "Nu am putut finaliza instalarea fișierului." }
+            require(totalBytes < 0L || partFile.length() == totalBytes) { "Descărcare incompletă." }
+            check(!cancelFlag.get()) { "Descărcare anulată." }
+            if (destination.name.endsWith(".gguf", true)) verifyGgufMagic(partFile)
+            java.nio.file.Files.move(partFile.toPath(), destination.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
             onProgress(
                 ActiveModelDownload(
                     entryId = entry.id,
@@ -483,6 +492,7 @@ object InAppModelDownloader {
         check(temp.mkdirs()) { "Nu am putut crea directorul temporar." }
         try {
             var count = 0
+            var expandedBytes = 0L
             TarArchiveInputStream(
                 BZip2CompressorInputStream(BufferedInputStream(FileInputStream(archive), 65536), true)
             ).use { tar ->
@@ -496,7 +506,18 @@ object InAppModelDownloader {
                     if (baseName.isEmpty() || baseName.startsWith(".") || ext !in allowedExt) continue
                     val out = File(temp, baseName).canonicalFile
                     require(out.path.startsWith(temp.canonicalPath + File.separator)) { "Cale nesigură în arhivă." }
-                    FileOutputStream(out).use { dest -> tar.copyTo(dest, 65536) }
+                    require(entry.isFile && !out.exists()) { "Intrare nesigură sau duplicată." }
+                    FileOutputStream(out).use { dest ->
+                        val buffer = ByteArray(65536)
+                        while (true) {
+                            if (cancelFlag.get()) error("Instalare anulată.")
+                            val n = tar.read(buffer)
+                            if (n < 0) break
+                            expandedBytes += n
+                            require(expandedBytes <= 2L * 1024 * 1024 * 1024) { "Arhivă prea mare." }
+                            dest.write(buffer, 0, n)
+                        }
+                    }
                 }
             }
 
@@ -583,12 +604,15 @@ object InAppModelDownloader {
     }
 
     private fun moveDirectoryReplacing(sourceDir: File, destDir: File) {
-        if (destDir.exists()) destDir.deleteRecursively()
         destDir.parentFile?.mkdirs()
-        if (sourceDir.renameTo(destDir)) return
-        check(sourceDir.copyRecursively(destDir, overwrite = true)) {
-            "Nu am putut instala fișierele în ${destDir.name}."
+        val backup = File(destDir.parentFile, "${destDir.name}.backup-${UUID.randomUUID()}")
+        val hadOld = destDir.exists()
+        if (hadOld) check(destDir.renameTo(backup)) { "Nu am putut păstra instalarea precedentă." }
+        if (!sourceDir.renameTo(destDir)) {
+            if (hadOld) check(backup.renameTo(destDir)) { "Restaurarea a eșuat; copia veche este în ${backup.name}." }
+            error("Nu am putut instala fișierele în ${destDir.name}.")
         }
+        if (hadOld) backup.deleteRecursively()
     }
 
     private fun verifyGgufMagic(file: File) {
@@ -606,7 +630,17 @@ object InAppModelDownloader {
         val conn = openConnectionFollowingRedirects(urlStr, method = "GET", rangeStart = 0L)
         try {
             if (conn.responseCode !in 200..299) return@runCatching null
-            conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                val sb = StringBuilder()
+                val buf = CharArray(8192)
+                val maxChars = 512 * 1024
+                while (sb.length < maxChars) {
+                    val read = reader.read(buf, 0, minOf(buf.size, maxChars - sb.length))
+                    if (read <= 0) break
+                    sb.append(buf, 0, read)
+                }
+                sb.toString()
+            }
         } finally {
             conn.disconnect()
         }

@@ -15,25 +15,29 @@ object SpeechChunks {
      * many whole sentences as fit; if not even the first fits, it is cut at a comma or a space.
      */
     fun take(text: String, limit: Int): Pair<String, String> {
+        val safeLimit = limit.coerceAtLeast(1)
         val rest = text.trim()
-        if (rest.length <= limit) return rest to ""
+        if (rest.length <= safeLimit) return rest to ""
         var end = 0
         for (sentence in SENTENCE.findAll(rest)) {
             val stop = sentence.range.first + sentence.value.trimEnd().length
-            if (stop > limit) break
+            if (stop > safeLimit) break
             end = stop
         }
-        if (end == 0) end = cutPoint(rest, limit)
+        if (end == 0) end = cutPoint(rest, safeLimit).coerceAtLeast(1)
         return rest.substring(0, end).trim() to rest.substring(end).trim()
     }
 
     /** All of [text] in pieces: the first at most [first] long so speech starts sooner, the rest at most [max]. */
     fun split(text: String, first: Int = 80, max: Int = 150): List<String> {
+        val safeFirst = first.coerceAtLeast(1)
+        val safeMax = max.coerceAtLeast(1)
         val out = mutableListOf<String>()
         var rest = text.trim()
         while (rest.isNotEmpty()) {
-            val (piece, after) = take(rest, if (out.isEmpty()) first else max)
-            out += piece
+            val (piece, after) = take(rest, if (out.isEmpty()) safeFirst else safeMax)
+            if (piece.isNotEmpty()) out += piece
+            if (after.length >= rest.length) break
             rest = after
         }
         return out

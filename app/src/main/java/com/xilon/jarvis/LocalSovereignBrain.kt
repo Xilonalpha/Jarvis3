@@ -49,6 +49,9 @@ sealed interface SovereignIntent {
     data class DeleteVoiceMacro(val trigger: String) : SovereignIntent
     data object ListVoiceMacros : SovereignIntent
     data class SetAssistantName(val name: String) : SovereignIntent
+    data class FetchLiveNews(val category: NewsCategory = NewsCategory.WORLD, val query: String? = null) : SovereignIntent
+    data class FetchWeather(val city: String? = null) : SovereignIntent
+    data class SearchLiveWeb(val query: String) : SovereignIntent
 }
 
 /**
@@ -94,6 +97,12 @@ object LocalSovereignBrain {
 
         // 0.6 Acoustic Phone Finder, Accelerometer Sentry Mode, Proactive Driving Mode, Audiobook Reader & Offline Vision
         parseSiriKillerIntent(norm)?.let { return it }
+
+        // 0.7 Live World News, Weather & Web Lookup (zero-API-key, works with or without GGUF!)
+        parseLiveWorldIntent(raw, norm)?.let { return it }
+
+        // 0.8 Negation Safety Guard: never execute actions when the user explicitly says "nu deschide...", "nu pune...", etc.
+        if (isNegatedDeviceCommand(cleanNorm)) return null
 
         // 1. Tactical Routines
         if (norm.contains("briefing") || norm.contains("raport matinal") || norm.contains("raport complet") || norm.contains("raport zilnic")) {
@@ -464,6 +473,86 @@ object LocalSovereignBrain {
         }
 
         return null
+    }
+
+    /**
+     * Parses natural Romanian & English requests for live world news, Romania news, topic updates,
+     * weather forecasts, and quick web lookups (zero-API-key HTTPS feeds).
+     */
+    private fun parseLiveWorldIntent(raw: String, norm: String): SovereignIntent? {
+        val cleanNorm = norm.replace('-', ' ').replace(PUNCT_CLEAN_REGEX, " ").replace(MULTI_SPACE_REGEX, " ").trim()
+
+        // 1. Weather ("vremea", "cum e vremea în Cluj", "prognoza meteo pentru Iași")
+        val asksWeather = cleanNorm == "vremea" || cleanNorm == "meteo" ||
+            cleanNorm.contains("cum e vremea") || cleanNorm.contains("cum este vremea") ||
+            cleanNorm.contains("prognoza meteo") || cleanNorm.contains("vremea in ") ||
+            cleanNorm.contains("vremea la ") || cleanNorm.contains("cum e afara") ||
+            cleanNorm.contains("ploua azi") || cleanNorm.contains("cat grade") ||
+            cleanNorm.contains("cate grade")
+        if (asksWeather) {
+            val cityMatch = Regex(
+                "(?:vremea|meteo|afara|afară|temperatura|temperatură|grade|prognoza|prognoză)(?:\\s+meteo)?\\s+(?:[iî]n|la|din|pentru)\\s+([\\p{L}][\\p{L}\\s-]{1,30})",
+                RegexOption.IGNORE_CASE,
+            ).find(raw)
+            val city = cityMatch?.groupValues?.getOrNull(1)
+                ?.replace(Regex("\\s+(?:azi|astazi|astăzi|acum|maine|mâine).*$", RegexOption.IGNORE_CASE), "")
+                ?.trim('?', '.', '!', ',', ' ')
+                ?.takeIf { it.length >= 2 }
+            return SovereignIntent.FetchWeather(city)
+        }
+
+        // 2. Explicit web search ("caută pe internet ...", "caută pe google ...", "caută pe net ...", "află despre ...")
+        val webPrefixes = listOf(
+            "cauta pe internet ", "caută pe internet ",
+            "cauta pe google ", "caută pe google ",
+            "cauta pe net ", "caută pe net ",
+            "cauta pe web ", "caută pe web ",
+            "afla despre ", "află despre ",
+            "ce e nou despre ", "ce mai e nou despre ",
+        )
+        for (prefix in webPrefixes) {
+            val normPref = normalizeDiacritics(prefix)
+            if (norm.startsWith(normPref) && raw.length > prefix.length + 1) {
+                val q = raw.substring(prefix.length).trim('?', '.', '!', ' ', ',')
+                if (q.length >= 2) return SovereignIntent.SearchLiveWeb(q)
+            }
+        }
+
+        // 3. World & topic news ("ce s-a întâmplat în lume", "știri", "ultimele știri", "noutăți", "știri despre AI")
+        val hasNewsKeyword = cleanNorm.contains("stiri") || cleanNorm.contains("noutati") ||
+            cleanNorm.contains("noutatile") || cleanNorm.contains("actualitati") ||
+            cleanNorm.contains("breaking news") || cleanNorm.contains("ultima ora") ||
+            cleanNorm.contains("ce s a intamplat") || cleanNorm.contains("ce sa intamplat") ||
+            cleanNorm.contains("ce se intampla in lume") || cleanNorm.contains("ce se mai intampla") ||
+            cleanNorm.contains("ce mai e nou") || cleanNorm.contains("ce e nou in lume") ||
+            cleanNorm.contains("ce e nou azi") || cleanNorm.contains("ce mai nou") ||
+            cleanNorm.contains("evenimente din lume") || cleanNorm.contains("evenimentele zilei")
+        if (!hasNewsKeyword) return null
+
+        // If user asks for news ABOUT a specific topic ("știri despre Tesla", "noutăți despre OpenAI")
+        val aboutMatch = Regex(
+            "(?:stiri|știri|noutati|noutăți|ultimele\\s+stiri|ultimele\\s+știri|actualitati|actualități)\\s+(?:despre|cu|legate\\s+de)\\s+(.+)",
+            RegexOption.IGNORE_CASE,
+        ).find(raw)
+        if (aboutMatch != null) {
+            val topicQuery = aboutMatch.groupValues[1].trim('?', '.', '!', ',', ' ')
+            if (topicQuery.length >= 2) {
+                return SovereignIntent.FetchLiveNews(NewsCategory.TOP, query = topicQuery)
+            }
+        }
+
+        val category = when {
+            cleanNorm.contains("sport") || cleanNorm.contains("fotbal") || cleanNorm.contains("meci") -> NewsCategory.SPORTS
+            cleanNorm.contains("tehnolog") || cleanNorm.contains("tech") || cleanNorm.contains("it ") ||
+                cleanNorm.endsWith(" it") || cleanNorm.contains("inteligenta artificiala") || Regex("\\bai\\b").containsMatchIn(cleanNorm) -> NewsCategory.TECH
+            cleanNorm.contains("econom") || cleanNorm.contains("financ") || cleanNorm.contains("bursa") || cleanNorm.contains("afacer") -> NewsCategory.BUSINESS
+            cleanNorm.contains("stiint") -> NewsCategory.SCIENCE
+            cleanNorm.contains("sanatat") || cleanNorm.contains("medic") -> NewsCategory.HEALTH
+            cleanNorm.contains("cultur") || cleanNorm.contains("film") || cleanNorm.contains("divertisment") -> NewsCategory.ENTERTAINMENT
+            cleanNorm.contains("romania") || cleanNorm.contains("tara") || cleanNorm.contains("bucuresti") -> NewsCategory.TOP
+            else -> NewsCategory.WORLD
+        }
+        return SovereignIntent.FetchLiveNews(category = category, query = null)
     }
 
     /**
@@ -1124,7 +1213,7 @@ object LocalSovereignBrain {
             }
             else -> {
                 val docHint = if (hasLocalDocs) " Poți spune și «întreabă documentele» pentru căutare în fișierele tale." else ""
-                "Comanda „$rawInput” este o întrebare liberă ce necesită un model GGUF încărcat din fila Modele. Toate funcțiile Android (muzică telefon/YouTube/Spotify, WhatsApp, Gmail, apeluri, volum, senzori, alarme) merg instant fără GGUF!$docHint"
+                "Pentru întrebări libere precum „$rawInput” încarcă un model GGUF din fila Modele. Poți cere instant și fără GGUF: știri din lume, vremea, căutare pe net, muzică (telefon/YouTube/Spotify), WhatsApp, Gmail, apeluri, volum, lanternă, senzori și alarme.$docHint"
             }
         }
     }
@@ -1227,6 +1316,16 @@ object LocalSovereignBrain {
             String.format(Locale.US, "%.2f", rounded).trimEnd('0').trimEnd('.')
         }
     }
+
+    private val NEGATED_ACTION_REGEX = Regex(
+        "^(?:te rog\\s+)?(?:nu|nu-mi|nu mi|nu imi|nu mai|dont|don t|do not)\\s+" +
+            "(?:deschide|deschideti|inchide|pune|baga|reda|porneste|opreste|aprinde|stinge|" +
+            "suna|apeleaza|trimite|scrie|cauta|da play|da volum|blocheaza|sterge|fa|activeaza|" +
+            "dezactiveaza|scaneaza|instaleaza|formeaza|open|play|call|send|turn on|turn off|start|stop|lock|delete)\\b"
+    )
+
+    internal fun isNegatedDeviceCommand(cleanNorm: String): Boolean =
+        NEGATED_ACTION_REGEX.containsMatchIn(cleanNorm)
 
     fun normalizeDiacritics(input: String): String = input
         .replace('ă', 'a')

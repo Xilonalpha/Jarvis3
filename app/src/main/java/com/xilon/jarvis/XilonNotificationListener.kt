@@ -48,6 +48,7 @@ class XilonNotificationListener : NotificationListenerService() {
 
     override fun onListenerDisconnected() {
         connected = false
+        replySessions.clear()
         super.onListenerDisconnected()
     }
 
@@ -87,7 +88,7 @@ class XilonNotificationListener : NotificationListenerService() {
         val actions = notif.actions ?: return
         for (action in actions) {
             val remoteInputs = action.remoteInputs
-            val replyInput = remoteInputs?.firstOrNull { it.allowFreeFormInput } ?: remoteInputs?.firstOrNull()
+            val replyInput = remoteInputs?.firstOrNull { it.allowFreeFormInput }
             val intent = action.actionIntent
             if (replyInput != null && intent != null && title.isNotBlank()) {
                 val nowMs = System.currentTimeMillis()
@@ -175,13 +176,15 @@ class XilonNotificationListener : NotificationListenerService() {
             val cleanMsg = message.trim()
             if (cleanMsg.isBlank()) return null
 
+            val nowMs = System.currentTimeMillis()
+            replySessions.entries.removeIf { nowMs - it.value.timestampMs > MAX_SESSION_AGE_MS }
             val sessions = replySessions.values
                 .filter { packageHint == null || it.packageName.contains(packageHint, ignoreCase = true) }
                 .sortedByDescending { it.timestampMs }
             if (sessions.isEmpty()) return null
 
             val target: ReplySession = if (senderQuery.isNullOrBlank()) {
-                // "răspunde-i că ajung în 5 minute" -> reply to the latest sender!
+                // "răspunde-i că ajung în 5 minute" -> reply to the latest valid sender!
                 sessions.first()
             } else {
                 val cleaned = LocalContactActions.normalizeRecipientQuery(senderQuery)
@@ -196,6 +199,11 @@ class XilonNotificationListener : NotificationListenerService() {
                     ?.first ?: return null
             }
 
+            if (nowMs - target.timestampMs > MAX_SESSION_AGE_MS) {
+                replySessions.remove(target.key)
+                return null
+            }
+
             return runCatching {
                 val fillIn = Intent()
                 val bundle = Bundle().apply {
@@ -203,9 +211,11 @@ class XilonNotificationListener : NotificationListenerService() {
                 }
                 RemoteInput.addResultsToIntent(arrayOf(target.remoteInput), fillIn, bundle)
                 target.pendingIntent.send(context, 0, fillIn)
-                "Am trimis direct în fundal pe ${target.appLabel} către ${target.senderName}: „$cleanMsg” (fără a debloca ecranul)."
+                "Răspuns expediat către ${target.senderName} prin ${target.appLabel}: „$cleanMsg” (livrarea depinde de aplicație)."
             }.getOrNull()
         }
+
+        private const val MAX_SESSION_AGE_MS = 2 * 60 * 60 * 1000L
 
         fun formatIncomingMessagesSpoken(senderFilter: String? = null): String {
             val list = recentMessages(senderFilter)

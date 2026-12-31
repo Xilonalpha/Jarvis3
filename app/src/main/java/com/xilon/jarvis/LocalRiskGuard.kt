@@ -20,7 +20,11 @@ data class PendingConfirmation(
     val risk: ActionRisk,
     val title: String,
     val reason: String,
-)
+    val createdAtNanos: Long = System.nanoTime(),
+) {
+    fun isExpired(nowNanos: Long = System.nanoTime()): Boolean =
+        nowNanos - createdAtNanos >= 60_000_000_000L
+}
 
 object LocalRiskGuard {
     private val messagingHints = listOf(

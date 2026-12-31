@@ -90,13 +90,26 @@ class LocalVectorStore(private val appContext: Context) : SQLiteOpenHelper(
             )
             """.trimIndent()
         )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS rag_meta (
+                meta_key TEXT PRIMARY KEY,
+                meta_value TEXT NOT NULL
+            )
+            """.trimIndent()
+        )
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        db.execSQL("DROP TABLE IF EXISTS rag_chunks_fts")
-        db.execSQL("DROP TABLE IF EXISTS rag_chunks")
-        db.execSQL("DROP TABLE IF EXISTS rag_documents")
-        onCreate(db)
+        // Non-destructive migration: preserve indexed user memories and documents across versions.
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS rag_meta (
+                meta_key TEXT PRIMARY KEY,
+                meta_value TEXT NOT NULL
+            )
+            """.trimIndent()
+        )
     }
 
     /**
@@ -117,6 +130,11 @@ class LocalVectorStore(private val appContext: Context) : SQLiteOpenHelper(
         val chunks = LocalVectorEngine.chunkText(text)
         if (chunks.isEmpty()) return 0
 
+        // Embedding/normalization may take much longer than inserts. Do not hold the write lock during inference.
+        val prepared = chunks.mapIndexed { idx, chunk ->
+            val combined = if (idx == 0 && !chunk.contains(cleanTitle, ignoreCase = true)) "$cleanTitle: $chunk" else chunk
+            LocalVectorEngine.normalize(combined) to LocalVectorEngine.toBytes(embedActive(combined))
+        }
         val now = System.currentTimeMillis()
         val db = writableDatabase
         db.beginTransaction()
@@ -134,13 +152,7 @@ class LocalVectorStore(private val appContext: Context) : SQLiteOpenHelper(
             db.insertOrThrow("rag_documents", null, docValues)
 
             chunks.forEachIndexed { idx, chunk ->
-                val combinedForIndex = if (idx == 0 && !chunk.contains(cleanTitle, ignoreCase = true)) {
-                    "$cleanTitle: $chunk"
-                } else {
-                    chunk
-                }
-                val normalized = LocalVectorEngine.normalize(combinedForIndex)
-                val vectorBytes = LocalVectorEngine.toBytes(embedActive(combinedForIndex))
+                val (normalized, vectorBytes) = prepared[idx]
 
                 val chunkValues = ContentValues().apply {
                     put("doc_id", cleanDocId)
@@ -192,7 +204,8 @@ class LocalVectorStore(private val appContext: Context) : SQLiteOpenHelper(
         val whereClause = if (!categoryFilter.isNullOrBlank()) "WHERE category = ?" else ""
         val whereArgs = if (!categoryFilter.isNullOrBlank()) arrayOf(categoryFilter.lowercase(Locale.ROOT)) else null
 
-        val hits = ArrayList<VectorSearchHit>()
+        val topK = limit.coerceIn(1, 20)
+        val topHits = java.util.PriorityQueue<VectorSearchHit>(topK + 1, compareBy<VectorSearchHit> { it.score })
         db.rawQuery(
             "SELECT id, doc_id, source_title, category, content, normalized_content, embedding FROM rag_chunks $whereClause",
             whereArgs,
@@ -224,23 +237,24 @@ class LocalVectorStore(private val appContext: Context) : SQLiteOpenHelper(
                     ftsMatched = id in ftsMatchedIds,
                 )
 
-                if (finalScore >= minScore) {
-                    hits += VectorSearchHit(
-                        docId = docId,
-                        sourceTitle = title,
-                        category = cat,
-                        content = content,
-                        score = finalScore,
-                        vectorScore = vecScore,
-                        lexicalScore = lexScore,
+                if (finalScore >= minScore && (topHits.size < topK || finalScore > (topHits.peek()?.score ?: 0f))) {
+                    topHits.offer(
+                        VectorSearchHit(
+                            docId = docId,
+                            sourceTitle = title,
+                            category = cat,
+                            content = content,
+                            score = finalScore,
+                            vectorScore = vecScore,
+                            lexicalScore = lexScore,
+                        )
                     )
+                    if (topHits.size > topK) topHits.poll()
                 }
             }
         }
 
-        return hits
-            .sortedByDescending { it.score }
-            .take(limit.coerceIn(1, 20))
+        return topHits.toList().sortedByDescending { it.score }
     }
 
     fun listDocuments(limit: Int = 60): List<IndexedDocumentSummary> {
@@ -411,7 +425,7 @@ class LocalVectorStore(private val appContext: Context) : SQLiteOpenHelper(
                 val docId = "file:${file.name}"
                 if (docId !in existingIds && file.length() in 3..(512 * 1024)) {
                     runCatching {
-                        val content = file.readText()
+                        val content = readBoundedUtf8(file, 512 * 1024)
                         if (content.isNotBlank()) {
                             upsertDocument(docId, file.name, CATEGORY_DOCUMENT, content)
                         }
@@ -419,6 +433,40 @@ class LocalVectorStore(private val appContext: Context) : SQLiteOpenHelper(
                 }
             }
         }
+        recordActiveEmbedderMeta()
+    }
+
+    private fun activeEmbedderId(): String {
+        val model = NeuralEmbedder.findModelFile(appContext)
+        val dim = NeuralEmbedder.activeDimensions(appContext)
+        return if (model != null) {
+            "onnx:${model.name}:${model.length()}:d$dim"
+        } else {
+            "hash:v1:d$dim"
+        }
+    }
+
+    private fun recordActiveEmbedderMeta() {
+        runCatching {
+            val cv = ContentValues().apply {
+                put("meta_key", "embedder_id")
+                put("meta_value", activeEmbedderId())
+            }
+            writableDatabase.insertWithOnConflict("rag_meta", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        }
+    }
+
+    private fun readBoundedUtf8(file: File, maxChars: Int): String {
+        val sb = StringBuilder()
+        file.bufferedReader(Charsets.UTF_8).use { reader ->
+            val buf = CharArray(8192)
+            while (sb.length < maxChars) {
+                val read = reader.read(buf, 0, minOf(buf.size, maxChars - sb.length))
+                if (read <= 0) break
+                sb.append(buf, 0, read)
+            }
+        }
+        return sb.toString()
     }
 
     private fun queryFtsIds(db: SQLiteDatabase, tokens: List<String>): Set<Long> {
@@ -458,7 +506,7 @@ class LocalVectorStore(private val appContext: Context) : SQLiteOpenHelper(
 
     companion object {
         const val DB_NAME = "xilon_vector_rag.db"
-        const val DB_VERSION = 1
+        const val DB_VERSION = 2
 
         const val CATEGORY_MEMORY = "memory"
         const val CATEGORY_PROFILE = "profile"

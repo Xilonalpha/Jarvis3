@@ -26,7 +26,8 @@ class LocalKnowledge(private val context: Context) {
         } else {
             "$safeBase.txt"
         }
-        val target = File(dir, targetName)
+        val uniqueName = "${UUID.randomUUID()}-$targetName"
+        val target = File(dir, uniqueName)
         try {
             val contentBuilder = StringBuilder()
             context.contentResolver.openInputStream(uri)?.use { src ->
@@ -43,12 +44,20 @@ class LocalKnowledge(private val context: Context) {
                 }
             } ?: error("Document inaccesibil")
 
-            contentBuilder.append(target.readText())
+            target.bufferedReader(Charsets.UTF_8).use { reader ->
+                val charBuf = CharArray(8192)
+                while (contentBuilder.length < 512 * 1024) {
+                    val remaining = (512 * 1024) - contentBuilder.length
+                    val read = reader.read(charBuf, 0, minOf(charBuf.size, remaining))
+                    if (read <= 0) break
+                    contentBuilder.append(charBuf, 0, read)
+                }
+            }
             val store = vectorStore ?: LocalVectorStore(context)
             val shouldClose = vectorStore == null
             val chunks = try {
                 store.upsertDocument(
-                    docId = "file:$targetName",
+                    docId = "file:$uniqueName",
                     title = displayName,
                     category = LocalVectorStore.CATEGORY_DOCUMENT,
                     text = contentBuilder.toString(),

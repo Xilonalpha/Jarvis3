@@ -100,6 +100,7 @@ object NeuralEmbedder {
         val tokFile = findTokenizerFile(context) ?: return null
 
         return runCatching {
+            synchronized(lock) {
             val activeSession: OrtSession
             val activeTok: LocalTokenizer
             val activeEnv: OrtEnvironment
@@ -111,8 +112,11 @@ object NeuralEmbedder {
                         setIntraOpNumThreads((Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4))
                         setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
                     }
-                    session = ortEnv.createSession(modelFile.absolutePath, opts)
-                    tokenizer = LocalTokenizer.load(tokFile)
+                    session = null
+                    tokenizer = null
+                    val nextTokenizer = LocalTokenizer.load(tokFile)
+                    session = opts.use { ortEnv.createSession(modelFile.absolutePath, it) }
+                    tokenizer = nextTokenizer
                     loadedModelPath = modelFile.absolutePath
                 }
                 activeEnv = env ?: OrtEnvironment.getEnvironment().also { env = it }
@@ -159,6 +163,7 @@ object NeuralEmbedder {
                 }
             } finally {
                 inputs.values.forEach { runCatching { it.close() } }
+            }
             }
         }.getOrNull()
     }

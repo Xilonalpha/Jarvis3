@@ -48,12 +48,15 @@ class LocalTasksVault(context: Context) {
         val clean = title.trim().take(240)
         require(clean.isNotEmpty()) { "Textul sarcinii nu poate fi gol." }
         val item = LocalTaskItem(
-            id = UUID.randomUUID().toString().take(8),
+            id = UUID.randomUUID().toString(),
             title = clean,
             done = false,
             createdAt = timeFmt.format(Date()),
         )
-        val updated = listOf(item) + all().take(79)
+        val existing = all()
+        val active = existing.filter { !it.done }
+        val completed = existing.filter { it.done }
+        val updated = listOf(item) + active + completed
         persist(updated)
         return item
     }
@@ -65,11 +68,22 @@ class LocalTasksVault(context: Context) {
     }
 
     fun completeMatching(query: String): LocalTaskItem? {
-        val needle = query.trim().lowercase(Locale.ROOT)
+        val needle = LocalSovereignBrain.normalizeDiacritics(query.trim().lowercase(Locale.ROOT))
         if (needle.isEmpty()) return null
         val items = all()
-        val match = items.firstOrNull { !it.done && it.title.lowercase(Locale.ROOT).contains(needle) }
-            ?: return null
+        val active = items.filter { !it.done }
+        val exact = active.filter {
+            LocalSovereignBrain.normalizeDiacritics(it.title.lowercase(Locale.ROOT)) == needle
+        }
+        val candidates = if (exact.isNotEmpty()) {
+            exact
+        } else {
+            active.filter {
+                LocalSovereignBrain.normalizeDiacritics(it.title.lowercase(Locale.ROOT)).contains(needle)
+            }
+        }
+        if (candidates.size != 1) return null
+        val match = candidates.first()
         persist(items.map { if (it.id == match.id) it.copy(done = true) else it })
         return match.copy(done = true)
     }

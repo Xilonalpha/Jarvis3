@@ -29,23 +29,27 @@ data class BiometricSample(
 
 data class BiometricScanSummary(
     val bpm: Int,
-    val hrvRmssdMs: Int,
-    val stressScore: Int,
+    val hrvRmssdMs: Int?,
+    val stressScore: Int?,
     val stressLabel: String,
-    val respiratoryRate: Int,
+    val respiratoryRate: Int?,
     val signalQualityPercent: Int,
     val durationSec: Int,
     val advice: String,
     val recordedAtMs: Long = System.currentTimeMillis(),
 ) {
     fun formatSpokenReport(): String {
-        val respPart = if (respiratoryRate > 0) " Ritm respirator estimat: $respiratoryRate respirații pe minut." else ""
-        return "Scanare biometrică completă. Puls: $bpm bătăi pe minut, variabilitate HRV: $hrvRmssdMs milisecunde, " +
-            "nivel de stres: $stressScore din 100 ($stressLabel).$respPart $advice"
+        val hrvPart = hrvRmssdMs?.let { ", variabilitate HRV estimată: $it milisecunde" } ?: ", variabilitate HRV indisponibilă"
+        val stressPart = stressScore?.let { ", scor euristic de stres (neclinic): $it din 100 ($stressLabel)" } ?: ""
+        val respPart = respiratoryRate?.takeIf { it > 0 }?.let { " Ritm respirator estimat: $it respirații pe minut." } ?: ""
+        return "Scanare optică PPG completă. Puls estimat: $bpm bătăi pe minut$hrvPart$stressPart.$respPart $advice"
     }
 
-    fun formatCompactBadge(): String =
-        "$bpm BPM • HRV ${hrvRmssdMs}ms • Stres $stressScore/100 ($stressLabel)"
+    fun formatCompactBadge(): String {
+        val hrvText = hrvRmssdMs?.let { "${it}ms" } ?: "N/A"
+        val stressText = stressScore?.let { "$it/100 ($stressLabel)" } ?: "N/A"
+        return "$bpm BPM • HRV $hrvText • Stres est. $stressText"
+    }
 }
 
 data class BiometricReading(
@@ -105,15 +109,17 @@ object BiometricPpgLogic {
         return score to label
     }
 
-    fun buildAdvice(bpm: Int, stressScore: Int): String = when {
-        stressScore >= 75 || bpm >= 105 ->
-            "Sistemul nervos arată încărcare ridicată. Îți recomand 3 cicluri lente de respirație 4-4-6 și o pauză scurtă."
-        stressScore >= 55 ->
-            "Ești ușor solicitat. Hidratează-te și păstrează un ritm calm în următoarele 15 minute."
+    fun buildAdvice(bpm: Int, stressScore: Int?): String = when {
+        (stressScore ?: 0) >= 75 || bpm >= 105 ->
+            "Estimarea optică indică solicitare crescută (nu este diagnostic medical). Îți recomand 3 cicluri lente de respirație 4-4-6 și o pauză scurtă."
+        (stressScore ?: 0) >= 55 ->
+            "Estimare moderată de solicitare. Hidratează-te și păstrează un ritm calm în următoarele 15 minute."
+        stressScore == null ->
+            "Semnalul HRV a fost insuficient pentru scorul euristic de stres. Repetă scanarea ținând degetul nemișcat."
         bpm < 56 ->
-            "Puls de repaus foarte eficient și relaxare vagală bună."
+            "Puls de repaus scăzut estimat optic (nu este diagnostic medical)."
         else ->
-            "Parametri cardiaci și autonomi în limite excelente."
+            "Valori estimate optic în interval uzual (nu înlocuiesc evaluarea medicală)."
     }
 
     fun analyzeSamples(samples: List<BiometricSample>): BiometricReading {
@@ -315,15 +321,9 @@ object BiometricPpgLogic {
             finalBpm != null &&
             spectralQuality >= 25
 
-        val resolvedHrv = hrvRmssdMs ?: if (readyToComplete) {
-            // Fallback RMSSD from IBI spread if slightly noisy consecutive differences
-            val diffs = validIbis.zipWithNext { a, b -> (b - a) * (b - a) }
-            if (diffs.isNotEmpty()) sqrt(diffs.average()).roundToInt().coerceIn(10, 140) else 32
-        } else {
-            null
-        }
-        val resolvedStress = if (finalBpm != null && resolvedHrv != null && (stressScore != null || readyToComplete)) {
-            computeStressScore(finalBpm, resolvedHrv)
+        val resolvedHrv = hrvRmssdMs
+        val resolvedStress = if (finalBpm != null && resolvedHrv != null && stressScore != null) {
+            stressScore to stressLabel
         } else {
             null
         }
@@ -335,15 +335,14 @@ object BiometricPpgLogic {
         }
 
         val summary = if (phase == BiometricPhase.COMPLETED && finalBpm != null) {
-            val hrvVal = resolvedHrv ?: 32
-            val (sScore, sLabel) = resolvedStress ?: computeStressScore(finalBpm, hrvVal)
-            val respVal = respiratoryRate ?: 15
+            val sScore = resolvedStress?.first
+            val sLabel = resolvedStress?.second ?: "Indisponibil"
             BiometricScanSummary(
                 bpm = finalBpm,
-                hrvRmssdMs = hrvVal,
+                hrvRmssdMs = resolvedHrv,
                 stressScore = sScore,
                 stressLabel = sLabel,
-                respiratoryRate = respVal,
+                respiratoryRate = respiratoryRate,
                 signalQualityPercent = spectralQuality,
                 durationSec = (durationMs / 1000L).toInt().coerceAtLeast(1),
                 advice = buildAdvice(finalBpm, sScore),

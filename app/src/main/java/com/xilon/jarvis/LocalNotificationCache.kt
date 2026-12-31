@@ -22,11 +22,14 @@ object LocalNotificationCache {
     }
 
     private val buffer = ArrayDeque<Entry>(40)
-    private val otpKeyword = Regex(".*(code|cod|otp|pin|verificare|parolă|parola).*", RegexOption.IGNORE_CASE)
-    private val otpDigits = Regex(".*\\b\\d{4,8}\\b.*")
+    private val otpKeyword = Regex(
+        "\\b(code|cod|otp|pin|verificare|parol[aă]|cvv|cvc|tan|2fa|mfa|token|passcode|one[-\\s]?time|security|autentificare|confirmare|bancar|card|tranzac[tț]ie|iban|cheie)\\b",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+    )
+    private val otpDigits = Regex("\\b\\d{4,8}\\b")
 
     fun isSensitiveOtp(text: String): Boolean =
-        otpKeyword.matches(text) && otpDigits.matches(text)
+        otpKeyword.containsMatchIn(text) && otpDigits.containsMatchIn(text)
 
     fun add(source: String, title: String, text: String): Boolean {
         if (isSensitiveOtp("$title $text")) return false
