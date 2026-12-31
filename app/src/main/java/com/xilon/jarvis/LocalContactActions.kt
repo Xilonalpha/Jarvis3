@@ -209,14 +209,6 @@ object LocalContactActions {
         val cleanMsg = message.trim()
         if (cleanMsg.isBlank()) return "Spune-mi ce mesaj vrei să îi trimit lui ${contact.displayName} pe WhatsApp."
 
-        // 1. TRUE LOCKSCREEN-SAFE BACKGROUND SEND via NotificationListener RemoteInput
-        XilonNotificationListener.tryDirectReply(
-            context = context,
-            senderQuery = contact.displayName,
-            message = cleanMsg,
-            packageHint = "whatsapp",
-        )?.let { return it }
-
         val rawPhone = contact.phone
             ?: return "Nu am un număr de telefon salvat pentru ${contact.displayName}."
         val phone = normalizeForWhatsApp(rawPhone)
@@ -257,12 +249,7 @@ object LocalContactActions {
                 LocalScreen.startActivitySafe(context, webIntent)
 
             if (opened) {
-                if (LocalScreen.isConnected()) {
-                    LocalScreen.scheduleAutoSend(delayMs = 1100L, pendingMessage = cleanMsg)
-                    "Trimit pe WhatsApp către $displayLabel: „$cleanMsg”."
-                } else {
-                    "Am deschis conversația WhatsApp cu $displayLabel și am pregătit mesajul „$cleanMsg”. Apasă Trimite (sau activează Serviciul de Accesibilitate XILON Holo din Sistem pentru trimitere 100% automată)."
-                }
+                "Am pregătit mesajul WhatsApp pentru $displayLabel. Verifică destinatarul și apasă Trimite."
             } else {
                 "Nu am putut deschide WhatsApp. Verifică dacă aplicația este instalată."
             }
@@ -289,14 +276,6 @@ object LocalContactActions {
         val cleanMsg = message.trim()
         if (cleanRecipient.isBlank()) return "Cui vrei să îi trimit mesajul pe WhatsApp?"
         if (cleanMsg.isBlank()) return "Ce mesaj vrei să îi trimit lui $cleanRecipient pe WhatsApp?"
-
-        // 1. TRUE LOCKSCREEN-SAFE BACKGROUND SEND via NotificationListener RemoteInput (works even with PIN lock!)
-        XilonNotificationListener.tryDirectReply(
-            context = context,
-            senderQuery = cleanRecipient,
-            message = cleanMsg,
-            packageHint = "whatsapp",
-        )?.let { return it }
 
         val resolved = if (looksLikePhoneNumber(cleanRecipient)) {
             ResolvedContact(displayName = cleanRecipient, phone = cleanRecipient)
@@ -339,12 +318,7 @@ object LocalContactActions {
             }
 
             if (LocalScreen.startActivitySafe(context, intent)) {
-                if (LocalScreen.isConnected() && finalBody.isNotEmpty()) {
-                    LocalScreen.scheduleAutoSend(delayMs = 1800L, pendingMessage = null)
-                    "Trimit emailul în Gmail către $displayLabel (subiect: $finalSubject)."
-                } else {
-                    "Am deschis Gmail către $displayLabel cu mesajul pregătit. Apasă Trimite (sau activează Accesibilitate XILON Holo pentru trimitere hands-free)."
-                }
+                "Am pregătit emailul pentru $displayLabel (subiect: $finalSubject). Verifică și apasă Trimite."
             } else {
                 "Nu am putut deschide Gmail."
             }
@@ -393,15 +367,6 @@ object LocalContactActions {
         message: String,
     ): String {
         val cleanMsg = message.trim()
-        if (cleanMsg.isNotBlank()) {
-            XilonNotificationListener.tryDirectReply(
-                context = context,
-                senderQuery = contact.displayName,
-                message = cleanMsg,
-                packageHint = "messaging",
-            )?.let { return it }
-        }
-
         val phone = contact.phone?.replace(Regex("[\\s\\-()]"), "")
             ?: return "Nu am un număr de telefon pentru ${contact.displayName}."
         val displayLabel = contact.displayName
@@ -412,12 +377,7 @@ object LocalContactActions {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             if (LocalScreen.startActivitySafe(context, smsIntent)) {
-                if (LocalScreen.isConnected() && cleanMsg.isNotEmpty()) {
-                    LocalScreen.scheduleAutoSend(delayMs = 1500L, pendingMessage = cleanMsg)
-                    "Trimit SMS către $displayLabel: „$cleanMsg”."
-                } else {
-                    "Am deschis aplicația SMS pentru $displayLabel cu mesajul pregătit."
-                }
+                "Am pregătit SMS-ul pentru $displayLabel. Verifică destinatarul și apasă Trimite."
             } else {
                 "Nu am putut deschide SMS."
             }

@@ -34,10 +34,10 @@ G: fără tuning agresiv; benchmark SoC și profiluri rămân.
 H: coalescing și izolarea progresului; protocol delta complet, stop/think/TTS și timpi măsurați rămân.
 I: protecție UI la callback vechi; startup lazy, Baseline Profiles, macrobenchmark și R8 rămân.
 J: vectorizare în afara tranzacției, indexare separată, ONNX lifecycle și import unique. Identitate hash embedder, migrare și indexare durabilă rămân.
-K/L: oprire și barge-in pentru traseele urmărite; modele fizice STT/TTS, Bluetooth, wake, ownership AudioRecord și deadline-uri rămân.
+K/L: oprire și barge-in pentru traseele urmărite; STT Offline nu mai revine automat la serviciul de rețea. Modele fizice STT/TTS, Bluetooth, wake, ownership AudioRecord și deadline-uri necesită probe.
 M: păstrate remediile AI Studio; cameră/PPG/animații nevalidate fizic.
 N: calculator confirmat prin teste; rutarea suplimentară întărită. Regresia integrală a comenzilor și STT rămâne.
-O: confirmare mesaje și ambiguitate; RemoteInput, notificări și click Send necesită audit/test real separat.
+O: RemoteInput necesită confirmarea ciornei exacte, expirare la 30 s, invalidare la modificarea notificării, consum unic și verificarea aplicației sursă. Eliminat click Send automat la compunerea mesajelor; utilizatorul trimite manual. Testele pe dispozitiv și validarea livrării rămân obligatorii.
 P: Copilot siguranță întărită. Verificarea obiectivelor și suitele injection/UI complete rămân.
 Q: cooldown, macro, tasks, lockscreen, Graphify remediate static; testele Android pe date mock și atomicitate între instanțe rămân.
 R: limite importuri, UUID și PCM; timeout OCR cu lifecycle, resampling incremental și testele fișierelor corupte rămân.

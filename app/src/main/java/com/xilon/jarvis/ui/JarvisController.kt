@@ -177,6 +177,7 @@ class JarvisController(
     private var btInitialized = false
     private var lastBtConnected = false
     private var pendingQuickReplySession: XilonNotificationListener.ReplySession? = null
+    private var pendingNotificationDraft: Pair<String, XilonNotificationListener.Companion.ReplyDraft>? = null
     private var pendingQuickReplyArmedAtMs: Long = 0L
     private val btListener: (BluetoothAudioState) -> Unit = { btState ->
         runOnMain {
@@ -2110,9 +2111,31 @@ class JarvisController(
         }
     }
 
+    private fun requestNotificationReplyConfirmation(draft: XilonNotificationListener.Companion.ReplyDraft): String {
+        if (_state.value.pendingConfirmation != null) return "Există deja o confirmare în așteptare. Rezolvă-o înainte de un alt răspuns."
+        val pending = PendingConfirmation(
+            command = "Răspuns la notificare",
+            risk = ActionRisk.HIGH,
+            title = "Confirmă răspunsul",
+            reason = draft.prompt,
+        )
+        pendingNotificationDraft = pending.id to draft
+        _state.update { it.copy(pendingConfirmation = pending) }
+        return draft.prompt
+    }
+
     fun confirmPendingAction() {
         val current = _state.value.pendingConfirmation ?: return
         val valid = !current.isExpired()
+        val draft = pendingNotificationDraft
+        pendingNotificationDraft = null
+        if (draft != null && draft.first == current.id) {
+            _state.update { it.copy(pendingConfirmation = null) }
+            val result = if (valid) XilonNotificationListener.sendConfirmedReply(activity, draft.second) else "Confirmarea a expirat. Nimic nu a fost trimis."
+            appendMessage(MessageRole.ASSISTANT, result)
+            if (_state.value.voiceModeOpen) deliverLiveVoiceReply(result) else speakReply(result)
+            return
+        }
         val copilotDeferred = pendingCopilotDecision
         if (copilotDeferred != null) {
             pendingCopilotDecision = null
@@ -2130,6 +2153,7 @@ class JarvisController(
     }
 
     fun denyPendingAction() {
+        pendingNotificationDraft = null
         val copilotDeferred = pendingCopilotDecision
         if (copilotDeferred != null) {
             pendingCopilotDecision = null
@@ -2295,6 +2319,7 @@ class JarvisController(
     }
 
     fun closeLiveVoiceMode() {
+        if (pendingNotificationDraft != null) denyPendingAction()
         voiceLoopHandler.removeCallbacksAndMessages(null)
         fullDuplexMonitor.stop()
         farFieldStandby.stop()
@@ -2751,6 +2776,9 @@ class JarvisController(
                                 }
                             }
                         }
+                        err == OfflineListening.ERR_OFFLINE_UNAVAILABLE -> {
+                            _state.update { it.copy(voicePhase = VoiceSessionPhase.PAUSED, voiceRmsLevel = 0f, voiceStatusHint = err) }
+                        }
                         OfflineListening.isRecoverable(err) && _state.value.voiceContinuousMode -> {
                             // Auto-recover from recognizer busy / transient audio / network errors without pausing!
                             consecutiveVoiceNoMatch++
@@ -2810,6 +2838,16 @@ class JarvisController(
 
     private fun handleLiveVoiceTurn(spokenText: String) {
         val lower = spokenText.lowercase(Locale.ROOT)
+        if (pendingNotificationDraft?.first == _state.value.pendingConfirmation?.id && pendingNotificationDraft != null) {
+            appendMessage(MessageRole.USER, spokenText)
+            val norm = LocalSovereignBrain.normalizeDiacritics(lower).replace(Regex("[?!.,;:]+"), " ").trim()
+            if (SiriMessagingDialog.isAffirmativePhrase(norm)) confirmPendingAction()
+            else {
+                denyPendingAction()
+                deliverLiveVoiceReply("Răspuns anulat. Nimic nu a fost trimis.")
+            }
+            return
+        }
         // 0. If Siri-style multi-turn WhatsApp/SMS/Gmail/Call dialog is active, route this reply to it first!
         if (siriDialog.isActive()) {
             pendingQuickReplySession = null
@@ -2837,20 +2875,12 @@ class JarvisController(
                     deliverLiveVoiceReply("Am anulat răspunsul.")
                     return
                 }
-                if (LocalSovereignBrain.interpretNaturalCommand(spokenText, assistantName = _state.value.assistantName) == null) {
-                    val sent = XilonNotificationListener.tryDirectReply(
-                        context = activity,
-                        senderQuery = quickSession.senderName,
-                        message = spokenText,
-                        packageHint = quickSession.packageName,
-                    )
-                    if (sent != null) {
-                        appendMessage(MessageRole.USER, spokenText)
-                        appendMessage(MessageRole.ASSISTANT, sent)
-                        deliverLiveVoiceReply(sent)
-                        return
-                    }
-                }
+                val draft = XilonNotificationListener.prepareReply(null, spokenText, quickSession)
+                appendMessage(MessageRole.USER, spokenText)
+                val response = if (draft != null) requestNotificationReplyConfirmation(draft) else "Notificarea nu mai este disponibilă."
+                appendMessage(MessageRole.ASSISTANT, response)
+                deliverLiveVoiceReply(response)
+                return
             }
         }
 
@@ -3104,25 +3134,9 @@ class JarvisController(
                 fromVoice = fromVoice,
             )
             is SovereignIntent.ReplyToMessage -> {
-                val direct = XilonNotificationListener.tryDirectReply(
-                    context = activity,
-                    senderQuery = intent.recipient,
-                    message = intent.message,
-                )
-                if (direct != null) {
-                    direct
-                } else if (!intent.recipient.isNullOrBlank()) {
-                    // No active notification from that sender -> fallback seamlessly to Siri WhatsApp flow!
-                    handleSiriDialogOutcome(
-                        outcome = siriDialog.startWhatsApp(intent.recipient, intent.message, requireConfirmation = fromVoice),
-                        originalInput = input,
-                        fromVoice = fromVoice,
-                    )
-                } else if (!XilonNotificationListener.isEnabledInSettings(activity)) {
-                    "Activează Direct Reply (Acces la Notificări) din fila Sistem ca să pot răspunde direct în fundal cu ecranul blocat."
-                } else {
-                    "Nu există niciun mesaj recent activ în notificări la care să pot răspunde direct."
-                }
+                val draft = XilonNotificationListener.prepareReply(intent.recipient, intent.message)
+                if (draft != null) requestNotificationReplyConfirmation(draft)
+                else "Nu există notificare unică și actuală pentru destinatar. Specifică numele exact și repetă comanda."
             }
             is SovereignIntent.ReadIncomingMessages -> {
                 XilonNotificationListener.formatIncomingMessagesSpoken(intent.senderFilter)

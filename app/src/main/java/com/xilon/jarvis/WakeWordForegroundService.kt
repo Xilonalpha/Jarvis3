@@ -408,6 +408,10 @@ class WakeWordForegroundService : Service() {
                         silentTimeoutOnMiss = false
                         handlingVoiceSession = false
                         stopSelf()
+                    } else if (err == OfflineListening.ERR_OFFLINE_UNAVAILABLE) {
+                        silentTimeoutOnMiss = false
+                        commandExecutor?.cancelDialog()
+                        speakAndFinish(err, expectFollowUp = false)
                     } else {
                         handleFollowUpMiss()
                     }

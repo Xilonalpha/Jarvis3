@@ -49,18 +49,21 @@ class BackgroundCommandExecutor(private val context: Context) {
 
     @Volatile
     private var pendingQuickReplyArmedAtMs: Long = 0L
+    @Volatile private var pendingReplyDraft: XilonNotificationListener.Companion.ReplyDraft? = null
 
     fun armNotificationQuickReply(session: XilonNotificationListener.ReplySession) {
+        pendingReplyDraft = null
         pendingQuickReplySession = session
         pendingQuickReplyArmedAtMs = SystemClock.elapsedRealtime()
     }
 
     fun clearPendingNotificationReply() {
         pendingQuickReplySession = null
+        pendingReplyDraft = null
         pendingQuickReplyArmedAtMs = 0L
     }
 
-    fun isDialogActive(): Boolean = siriDialog.isActive()
+    fun isDialogActive(): Boolean = siriDialog.isActive() || pendingReplyDraft != null
 
     fun cancelDialog() {
         clearPendingNotificationReply()
@@ -74,6 +77,16 @@ class BackgroundCommandExecutor(private val context: Context) {
         }
         val lower = text.lowercase(Locale.ROOT)
         val norm = LocalSovereignBrain.normalizeDiacritics(lower)
+
+        pendingReplyDraft?.let { draft ->
+            clearPendingNotificationReply()
+            val answer = norm.replace(Regex("[?!.,;:]+"), " ").trim()
+            return BackgroundExecResult(
+                if (SiriMessagingDialog.isAffirmativePhrase(answer)) XilonNotificationListener.sendConfirmedReply(context, draft)
+                else "Răspuns anulat. Nimic nu a fost trimis.",
+                expectFollowUp = false,
+            )
+        }
 
         // 0. If a Siri multi-turn WhatsApp/SMS/Gmail/Call dialog is active, route this turn directly to it!
         if (siriDialog.isActive()) {
@@ -98,20 +111,11 @@ class BackgroundCommandExecutor(private val context: Context) {
                 if (SiriMessagingDialog.isCancelPhrase(cleanNorm) || SiriMessagingDialog.isNegativePhrase(cleanNorm)) {
                     return BackgroundExecResult("Am anulat răspunsul.", expectFollowUp = false)
                 }
-                val currentName = JarvisSettings.loadAssistantName(context)
-                if (LocalSovereignBrain.interpretNaturalCommand(text, assistantName = currentName) == null &&
-                    executeDeterministic(text, lower) == null
-                ) {
-                    val sent = XilonNotificationListener.tryDirectReply(
-                        context = context,
-                        senderQuery = quickSession.senderName,
-                        message = text,
-                        packageHint = quickSession.packageName,
-                    )
-                    if (sent != null) {
-                        return BackgroundExecResult(sent, expectFollowUp = false)
-                    }
-                }
+                // Dictation in this window only prepares a reply; it never runs commands as a predicate.
+                val draft = XilonNotificationListener.prepareReply(null, text, quickSession)
+                    ?: return BackgroundExecResult("Notificarea nu mai este disponibilă.")
+                pendingReplyDraft = draft
+                return BackgroundExecResult(draft.prompt, expectFollowUp = true)
             }
         }
 
@@ -242,21 +246,11 @@ class BackgroundCommandExecutor(private val context: Context) {
             siriDialog.startCall(intent.recipient)
         )
         is SovereignIntent.ReplyToMessage -> {
-            val direct = XilonNotificationListener.tryDirectReply(
-                context = context,
-                senderQuery = intent.recipient,
-                message = intent.message,
-            )
-            when {
-                direct != null -> BackgroundExecResult(direct)
-                !intent.recipient.isNullOrBlank() -> wrapDialog(
-                    siriDialog.startWhatsApp(intent.recipient, intent.message, requireConfirmation = true)
-                )
-                !XilonNotificationListener.isEnabledInSettings(context) -> BackgroundExecResult(
-                    "Activează Direct Reply din fila Sistem a aplicației XILON Holo pentru răspunsuri directe în fundal."
-                )
-                else -> BackgroundExecResult("Nu există niciun mesaj recent în notificări la care să răspund.")
-            }
+            val draft = XilonNotificationListener.prepareReply(intent.recipient, intent.message)
+            if (draft != null) {
+                pendingReplyDraft = draft
+                BackgroundExecResult(draft.prompt, expectFollowUp = true)
+            } else BackgroundExecResult("Nu există o notificare unică și actuală pentru destinatar. Specifică numele exact și repetă comanda.")
         }
         is SovereignIntent.ReadIncomingMessages -> BackgroundExecResult(
             XilonNotificationListener.formatIncomingMessagesSpoken(intent.senderFilter)

@@ -7,6 +7,8 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.os.SystemClock
+import java.util.concurrent.atomic.AtomicBoolean
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
@@ -14,16 +16,9 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Real Android `NotificationListenerService` that enables **lockscreen-safe background replies**
- * (just like Wear OS / Android Auto / Siri) via `Notification.Action` + `RemoteInput`.
- *
- * When a message arrives on WhatsApp, Telegram, Messenger, Signal, SMS, or Gmail, XILON caches
- * its live `RemoteInput` handle in RAM (never persisted, OTP/PIN codes strictly scrubbed).
- * Even if the phone is **locked with a PIN**, shouting:
- *   "Hey Jarvis, trimite mesaj lui Olivia că ajung în 5 minute"
- * or:
- *   "Hey Jarvis, răspunde-i că vin acum"
- * dispatches the reply silently in the background without needing to unlock the screen!
+ * Caches live notification reply handles in RAM. Sensitive OTP content is filtered.
+ * A reply requires confirmation of the exact recipient and message; stale or changed
+ * notifications invalidate a draft. Android permissions and app behavior still apply.
  */
 class XilonNotificationListener : NotificationListenerService() {
 
@@ -40,15 +35,20 @@ class XilonNotificationListener : NotificationListenerService() {
 
     override fun onListenerConnected() {
         super.onListenerConnected()
-        connected = true
+        synchronized(replyLock) {
+            replySessions.clear()
+            connected = true
+        }
         runCatching {
             activeNotifications?.forEach { captureNotification(it, isLivePost = false) }
         }
     }
 
     override fun onListenerDisconnected() {
-        connected = false
-        replySessions.clear()
+        synchronized(replyLock) {
+            connected = false
+            replySessions.clear()
+        }
         super.onListenerDisconnected()
     }
 
@@ -58,11 +58,13 @@ class XilonNotificationListener : NotificationListenerService() {
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         if (sbn != null) {
-            replySessions.remove(sbn.key)
+            synchronized(replyLock) { replySessions.remove(sbn.key) }
         }
     }
 
     private fun captureNotification(sbn: StatusBarNotification, isLivePost: Boolean) {
+        // Every update invalidates an earlier reply handle, even if it is now sensitive or lacks RemoteInput.
+        val previous = synchronized(replyLock) { replySessions.remove(sbn.key) }
         val pkg = sbn.packageName ?: return
         if (pkg == packageName) return
         val notif = sbn.notification ?: return
@@ -90,9 +92,10 @@ class XilonNotificationListener : NotificationListenerService() {
             val remoteInputs = action.remoteInputs
             val replyInput = remoteInputs?.firstOrNull { it.allowFreeFormInput }
             val intent = action.actionIntent
-            if (replyInput != null && intent != null && title.isNotBlank()) {
+            if (replyInput != null && intent != null && title.isNotBlank() && intent.creatorPackage == pkg &&
+                (android.os.Build.VERSION.SDK_INT < 28 || action.semanticAction == Notification.Action.SEMANTIC_ACTION_REPLY)) {
                 val nowMs = System.currentTimeMillis()
-                val prev = replySessions[sbn.key]
+                val prev = previous
                 val session = ReplySession(
                     key = sbn.key,
                     packageName = pkg,
@@ -103,7 +106,10 @@ class XilonNotificationListener : NotificationListenerService() {
                     pendingIntent = intent,
                     remoteInput = replyInput,
                 )
-                replySessions[sbn.key] = session
+                synchronized(replyLock) {
+                    if (!connected) return
+                    replySessions[sbn.key] = session
+                }
 
                 // Proactive Hands-Free / Driving Mode announcement callback (live posts only, deduped)
                 if (isLivePost && text.isNotBlank()) {
@@ -140,6 +146,16 @@ class XilonNotificationListener : NotificationListenerService() {
         var onBackgroundIncomingMessage: ((ReplySession) -> Unit)? = null
 
         private val replySessions = ConcurrentHashMap<String, ReplySession>()
+        private val replyLock = Any()
+
+        class ReplyDraft internal constructor(
+            internal val target: ReplySession,
+            internal val message: String,
+            internal val expiresAt: Long,
+        ) {
+            internal val consumed = AtomicBoolean(false)
+            val prompt: String get() = "Răspund lui ${target.senderName} prin ${target.appLabel}: «$message». Confirmi?"
+        }
 
         fun isConnected(): Boolean = connected
 
@@ -150,10 +166,16 @@ class XilonNotificationListener : NotificationListenerService() {
             return flat.split(':').any { it.equals(target, ignoreCase = true) || it.contains(context.packageName) }
         }
 
-        fun activeSessionCount(): Int = replySessions.size
+        fun activeSessionCount(): Int = recentMessages().size
 
         fun recentMessages(senderFilter: String? = null): List<ReplySession> {
-            val all = replySessions.values.sortedByDescending { it.timestampMs }
+            val now = System.currentTimeMillis()
+            val all = synchronized(replyLock) {
+                if (!connected) emptyList() else {
+                    replySessions.entries.removeIf { now - it.value.timestampMs !in 0L..MAX_SESSION_AGE_MS }
+                    replySessions.values.sortedByDescending { it.timestampMs }
+                }
+            }
             if (senderFilter.isNullOrBlank()) return all
             val cleaned = LocalContactActions.normalizeRecipientQuery(senderFilter)
             val qNorm = LocalSovereignBrain.normalizeDiacritics(cleaned.lowercase(Locale.ROOT))
@@ -161,58 +183,50 @@ class XilonNotificationListener : NotificationListenerService() {
             return all.filter { LocalContactActions.matchContactScore(qNorm, stem, it.senderName) > 0 }
         }
 
-        /**
-         * Attempts to send a silent background reply via Android `RemoteInput` (`PendingIntent.send`).
-         * **Works even when the device is locked with a PIN / fingerprint!**
-         *
-         * @return Spoken Romanian confirmation if sent, or `null` if no matching active reply session exists.
-         */
-        fun tryDirectReply(
-            context: Context,
+        /** Prepare an exact, one-shot reply; preparing has no external side effect. */
+        fun prepareReply(
             senderQuery: String?,
             message: String,
-            packageHint: String? = null,
-        ): String? {
-            val cleanMsg = message.trim()
-            if (cleanMsg.isBlank()) return null
-
-            val nowMs = System.currentTimeMillis()
-            replySessions.entries.removeIf { nowMs - it.value.timestampMs > MAX_SESSION_AGE_MS }
-            val sessions = replySessions.values
-                .filter { packageHint == null || it.packageName.contains(packageHint, ignoreCase = true) }
-                .sortedByDescending { it.timestampMs }
-            if (sessions.isEmpty()) return null
-
-            val target: ReplySession = if (senderQuery.isNullOrBlank()) {
-                // "răspunde-i că ajung în 5 minute" -> reply to the latest valid sender!
-                sessions.first()
+            expectedSession: ReplySession? = null,
+        ): ReplyDraft? = synchronized(replyLock) {
+            val clean = message.trim()
+            if (!connected || clean.isBlank() || clean.length > 2000) return@synchronized null
+            val sessions = recentMessages()
+            val target = if (expectedSession != null) {
+                sessions.singleOrNull { it === expectedSession }
             } else {
-                val cleaned = LocalContactActions.normalizeRecipientQuery(senderQuery)
-                val qNorm = LocalSovereignBrain.normalizeDiacritics(cleaned.lowercase(Locale.ROOT))
-                val stem = LocalContactActions.stripRomanianInflection(qNorm)
-                sessions
-                    .mapNotNull { session ->
-                        val score = LocalContactActions.matchContactScore(qNorm, stem, session.senderName)
-                        if (score > 0) session to score else null
-                    }
-                    .maxWithOrNull(compareBy<Pair<ReplySession, Int>> { it.second }.thenBy { it.first.timestampMs })
-                    ?.first ?: return null
-            }
+                val query = senderQuery?.let {
+                    LocalSovereignBrain.normalizeDiacritics(LocalContactActions.normalizeRecipientQuery(it).lowercase(Locale.ROOT))
+                }.orEmpty()
+                val matches = if (query.isBlank()) sessions else sessions.filter {
+                    LocalSovereignBrain.normalizeDiacritics(it.senderName.lowercase(Locale.ROOT)) == query
+                }
+                matches.singleOrNull()
+            } ?: return@synchronized null
+            if (target.pendingIntent.creatorPackage != target.packageName || !target.remoteInput.allowFreeFormInput) return@synchronized null
+            ReplyDraft(target, clean, SystemClock.elapsedRealtime() + 30_000L)
+        }
 
-            if (nowMs - target.timestampMs > MAX_SESSION_AGE_MS) {
-                replySessions.remove(target.key)
-                return null
+        /** Call only after explicit confirmation of the displayed/spoken draft. */
+        fun sendConfirmedReply(context: Context, draft: ReplyDraft): String = synchronized(replyLock) {
+            if (!draft.consumed.compareAndSet(false, true)) return@synchronized "Confirmarea a fost deja utilizată."
+            val target = draft.target
+            if (!connected || SystemClock.elapsedRealtime() >= draft.expiresAt ||
+                replySessions[target.key] !== target ||
+                System.currentTimeMillis() - target.timestampMs !in 0L..MAX_SESSION_AGE_MS ||
+                target.pendingIntent.creatorPackage != target.packageName ||
+                !target.remoteInput.allowFreeFormInput) {
+                return@synchronized "Răspuns neexpediat: notificarea sau confirmarea a expirat."
             }
-
-            return runCatching {
+            runCatching {
                 val fillIn = Intent()
                 val bundle = Bundle().apply {
-                    putCharSequence(target.remoteInput.resultKey, cleanMsg)
+                    putCharSequence(target.remoteInput.resultKey, draft.message)
                 }
                 RemoteInput.addResultsToIntent(arrayOf(target.remoteInput), fillIn, bundle)
                 target.pendingIntent.send(context, 0, fillIn)
-                "Răspuns expediat către ${target.senderName} prin ${target.appLabel}: „$cleanMsg” (livrarea depinde de aplicație)."
-            }.getOrNull()
+                "Am solicitat aplicației ${target.appLabel} să trimită răspunsul către ${target.senderName}. Livrarea nu este confirmată."
+            }.getOrElse { "Răspuns neexpediat: aplicația a refuzat acțiunea." }
         }
 
         private const val MAX_SESSION_AGE_MS = 2 * 60 * 60 * 1000L
