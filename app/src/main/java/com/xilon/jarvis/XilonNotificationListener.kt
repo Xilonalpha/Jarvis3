@@ -207,6 +207,19 @@ class XilonNotificationListener : NotificationListenerService() {
             ReplyDraft(target, clean, SystemClock.elapsedRealtime() + 30_000L)
         }
 
+        /** Explicit send command: dispatch directly to a unique, current notification target. */
+        fun tryDirectReply(context: Context, senderQuery: String?, message: String, packageHint: String? = null): String? {
+            val candidates = recentMessages().filter { packageHint == null || it.packageName.contains(packageHint, ignoreCase = true) }
+            val query = senderQuery?.let {
+                LocalSovereignBrain.normalizeDiacritics(LocalContactActions.normalizeRecipientQuery(it).lowercase(Locale.ROOT))
+            }.orEmpty()
+            val target = if (query.isBlank()) candidates.firstOrNull() else candidates.singleOrNull {
+                LocalSovereignBrain.normalizeDiacritics(it.senderName.lowercase(Locale.ROOT)) == query
+            }
+            val draft = target?.let { prepareReply(null, message, it) } ?: return null
+            return sendConfirmedReply(context, draft)
+        }
+
         /** Call only after explicit confirmation of the displayed/spoken draft. */
         fun sendConfirmedReply(context: Context, draft: ReplyDraft): String = synchronized(replyLock) {
             if (!draft.consumed.compareAndSet(false, true)) return@synchronized "Confirmarea a fost deja utilizată."

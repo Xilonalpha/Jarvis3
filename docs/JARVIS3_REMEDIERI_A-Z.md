@@ -37,7 +37,7 @@ J: vectorizare în afara tranzacției, indexare separată, ONNX lifecycle și im
 K/L: oprire și barge-in pentru traseele urmărite; STT Offline nu mai revine automat la serviciul de rețea. Modele fizice STT/TTS, Bluetooth, wake, ownership AudioRecord și deadline-uri necesită probe.
 M: păstrate remediile AI Studio; cameră/PPG/animații nevalidate fizic.
 N: calculator confirmat prin teste; rutarea suplimentară întărită. Regresia integrală a comenzilor și STT rămâne.
-O: RemoteInput necesită confirmarea ciornei exacte, expirare la 30 s, invalidare la modificarea notificării, consum unic și verificarea aplicației sursă. Eliminat click Send automat la compunerea mesajelor; utilizatorul trimite manual. Testele pe dispozitiv și validarea livrării rămân obligatorii.
+O: Trimiterea automată WhatsApp/SMS/Gmail și răspunsurile directe au fost restabilite la cererea proprietarului; validarea pe dispozitiv rămâne necesară.
 P: Copilot siguranță întărită. Verificarea obiectivelor și suitele injection/UI complete rămân.
 Q: cooldown, macro, tasks, lockscreen, Graphify remediate static; lanțurile se opresc la confirmări și cereri LAN/asincrone urmărite. Testele Android pe date mock și atomicitate între instanțe rămân.
 R: limite importuri, UUID și PCM; timeout OCR cu lifecycle, resampling incremental și testele fișierelor corupte rămân.
